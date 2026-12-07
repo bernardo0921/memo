@@ -57,6 +57,80 @@ void main() {
     expect(workspace.notes.single.recordedAt, DateTime(2026, 12, 7));
   });
 
+  test('persists people links, profile, and encrypted chat threads', () async {
+    await repository.createVault('correct-horse-battery');
+    final person = Person(
+      id: 'alex',
+      name: 'Alex Morgan',
+      nicknames: ['AJ'],
+      emails: ['alex@example.test'],
+      details: 'Project collaborator.',
+    );
+    final source = DiarySource(
+      id: 'entry-1',
+      type: DiaryRecordType.entry,
+      title: 'Coffee',
+      occasionDate: DateTime(2026, 12, 4),
+      recordedAt: DateTime(2026, 12, 4),
+      excerpt: 'Met Alex for coffee.',
+    );
+    await repository.saveWorkspace(
+      notes: [
+        JournalNote(
+          id: 'entry-1',
+          title: 'Coffee',
+          body: 'Met Alex for coffee.',
+          occasionDate: DateTime(2026, 12, 4),
+          recordedAt: DateTime(2026, 12, 4),
+          updatedAt: DateTime(2026, 12, 4),
+          personIds: ['alex'],
+        ),
+      ],
+      memories: const [],
+      aboutMe: 'I prefer concise summaries.',
+      people: [person],
+      threads: [
+        ChatThread(
+          id: 'thread-1',
+          title: 'Alex',
+          createdAt: DateTime(2026, 12, 4),
+          updatedAt: DateTime(2026, 12, 4),
+          isTitleCustom: true,
+          messages: [
+            AssistantMessage(
+              text: 'You met Alex for coffee. [S1]',
+              fromUser: false,
+              sources: [source],
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final workspace = await repository.loadWorkspace();
+    expect(workspace.aboutMe, 'I prefer concise summaries.');
+    expect(workspace.people.single.emails, ['alex@example.test']);
+    expect(workspace.notes.single.personIds, ['alex']);
+    expect(
+      workspace.threads.single.messages.single.sources.single.id,
+      'entry-1',
+    );
+    expect(workspace.threads.single.isTitleCustom, isTrue);
+    final records = await repository.loadRecords();
+    expect(
+      records
+          .firstWhere((record) => record.id == 'entry-1')
+          .linkedPeople
+          .single
+          .name,
+      'Alex Morgan',
+    );
+    expect(records.firstWhere((record) => record.id == 'alex').aliases, [
+      'AJ',
+      'alex@example.test',
+    ]);
+  });
+
   test(
     'encrypts an existing plaintext journal without losing its dates',
     () async {

@@ -49,11 +49,18 @@ class AiAssistantService {
       );
     }
 
-    if (retrieval.memories.isEmpty) {
+    final referencesCurrentConversation = _asksAboutCurrentConversation(
+      question,
+    );
+    final requiresPersonalEvidence = _requiresPersonalEvidence(
+      question,
+      retrieval,
+      referencesCurrentConversation,
+    );
+    if (retrieval.memories.isEmpty && requiresPersonalEvidence) {
       final range = retrieval.dateRange;
       final missing = range == null
-          ? 'I couldn’t find diary entries or personal memories that contain '
-                'enough information to answer that.'
+          ? 'I couldn’t find saved information that is enough to answer that personal question.'
           : 'I couldn’t find any diary entries dated ${range.description}. '
                 'Your journal may not contain enough information to answer that.';
       return AssistantReply(text: missing, sources: const []);
@@ -73,7 +80,7 @@ class AiAssistantService {
         .allMatches(answer)
         .map((match) => match.group(1)!)
         .toSet();
-    if (citedReferences.isEmpty ||
+    if (citedReferences.isNotEmpty &&
         !allowedReferences.containsAll(citedReferences)) {
       return AssistantReply(
         text: retrieval.usedFallback
@@ -81,6 +88,31 @@ class AiAssistantService {
             : 'The local model did not provide verifiable diary references, so I can’t present its response as a confirmed answer. Please review the matching entries below.',
         sources: retrieval.sources,
       );
+    }
+
+    if (citedReferences.isEmpty) {
+      if (requiresPersonalEvidence) {
+        return AssistantReply(
+          text: retrieval.usedFallback
+              ? 'I couldn’t find enough supporting detail in the recent entries I checked. Try mentioning a person, place, or activity, or review the entries below.'
+              : 'The local model did not provide verifiable sources, so I can’t present personal details as confirmed. Please review the matching records below.',
+          sources: retrieval.sources,
+        );
+      }
+      if (referencesCurrentConversation) {
+        return AssistantReply(
+          text:
+              'From this conversation (not saved in your diary):\n${answer.trim()}',
+          sources: const [],
+        );
+      }
+      final generalAnswer =
+          answer.trim().startsWith(
+            'General knowledge (not verified by your diary):',
+          )
+          ? answer.trim()
+          : 'General knowledge (not verified by your diary):\n${answer.trim()}';
+      return AssistantReply(text: generalAnswer, sources: const []);
     }
 
     return AssistantReply(
@@ -91,6 +123,44 @@ class AiAssistantService {
           .toList(),
     );
   }
+
+  bool _requiresPersonalEvidence(
+    String question,
+    RetrievalResult retrieval,
+    bool referencesCurrentConversation,
+  ) {
+    if (referencesCurrentConversation) return false;
+    final normalized = question.toLowerCase();
+    if (retrieval.dateRange != null &&
+        RegExp(
+          r'\b(meet|meeting|discuss|visit|work|attend|activity|appointment|happen|do)\b',
+        ).hasMatch(normalized)) {
+      return true;
+    }
+    final explicitlyAboutSavedHistory = RegExp(
+      r'\b(journal|diary|entry|entries|memory|memories|recorded|remember|last time|yesterday|last week|recently|who did i|what did i|when did i|where did i)\b',
+    ).hasMatch(normalized);
+    if (explicitlyAboutSavedHistory) return true;
+
+    final asksForContactOrRelationship = RegExp(
+      r'\b(email address|email|nickname|nicknames|relationship|my friend|my colleague|my manager)\b',
+    ).hasMatch(normalized);
+    if (asksForContactOrRelationship) return true;
+
+    final hasFirstPerson = RegExp(r'\b(i|me|my|mine|we|us|our|ours)\b')
+        .hasMatch(normalized);
+    final asksForFact = RegExp(
+      r'\b(what|who|where|when|which|how many|how often|did|have|am|was|were|tell me|describe|summari[sz]e)\b',
+    ).hasMatch(normalized);
+    final requestsAdviceOrGeneralHelp = RegExp(
+      r'\b(should|could|recommend|advice|suggest|how to|explain|help me)\b',
+    ).hasMatch(normalized);
+    return hasFirstPerson && asksForFact && !requestsAdviceOrGeneralHelp;
+  }
+
+  bool _asksAboutCurrentConversation(String question) => RegExp(
+    r'\b(this chat|this conversation|our chat|our conversation|just said|just discussed|what did we talk about)\b',
+  ).hasMatch(question.toLowerCase());
 
   String _formatDate(DateTime date) =>
       '${date.year.toString().padLeft(4, '0')}-'

@@ -96,7 +96,7 @@ class MemoryRetriever {
         dateCandidates.add(record);
       }
 
-      final score = _score(record, terms);
+      final score = _score(record, terms, question);
       if (score > 0) {
         scored.add((record: record, score: score));
       }
@@ -114,7 +114,10 @@ class MemoryRetriever {
             .map((record) => (record: record, score: 0)),
       );
       usedFallback = true;
-    } else if (dateRange == null && scored.isEmpty && records.isNotEmpty) {
+    } else if (dateRange == null &&
+        scored.isEmpty &&
+        records.isNotEmpty &&
+        _shouldUseRecentFallback(question)) {
       final recent = records.toList()
         ..sort(
           (left, right) =>
@@ -178,8 +181,7 @@ class MemoryRetriever {
     };
   }
 
-  int _score(DiaryRecord record, Set<String> terms) {
-    if (terms.isEmpty) return 0;
+  int _score(DiaryRecord record, Set<String> terms, String question) {
     final titleTerms = _terms(record.title);
     final bodyTerms = _terms(record.text);
     var score = 0;
@@ -187,7 +189,50 @@ class MemoryRetriever {
       if (titleTerms.contains(term)) score += 4;
       if (bodyTerms.contains(term)) score += 2;
     }
+    if (RegExp(
+      r'\b(about me|myself|my profile|who am i)\b',
+      caseSensitive: false,
+    ).hasMatch(question)) {
+      if (record.type == DiaryRecordType.profile) score += 12;
+      if (record.type == DiaryRecordType.memory) score += 4;
+    }
+    if (record.type == DiaryRecordType.person &&
+        record.aliases.any((alias) => _mentions(question, alias))) {
+      score += 12;
+    }
+    for (final person in record.linkedPeople) {
+      if ([
+        person.name,
+        ...person.nicknames,
+      ].any((name) => _mentions(question, name))) {
+        score += 8;
+      }
+    }
     return score;
+  }
+
+  bool _mentions(String question, String value) {
+    final normalized = value.trim().toLowerCase();
+    if (normalized.isEmpty) return false;
+    if (normalized.contains('@')) {
+      return question.toLowerCase().contains(normalized);
+    }
+
+    return RegExp(
+      '\\b${RegExp.escape(normalized)}\\b',
+      caseSensitive: false,
+    ).hasMatch(question);
+  }
+
+  bool _shouldUseRecentFallback(String question) {
+    final normalized = question.toLowerCase();
+    final generalRequest = RegExp(
+      r'\b(explain|define|how to|how do|what is|why does|why do|recommend|give me advice|tell me a joke|what do you think)\b',
+    ).hasMatch(normalized);
+    final personalContext = RegExp(
+      r'\b(my|mine|myself|i|me|we|us|our|ours|diary|journal|entry|memory|remember|recently|yesterday|last week|what did|who did|when did|where did)\b',
+    ).hasMatch(normalized);
+    return !generalRequest || personalContext;
   }
 
   Set<String> _terms(String text) => {

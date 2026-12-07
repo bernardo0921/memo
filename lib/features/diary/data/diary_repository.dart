@@ -120,6 +120,8 @@ class DiaryRepository {
     }
     final noteItems = decoded['notes'] as List<dynamic>? ?? const [];
     final memoryItems = decoded['memories'] as List<dynamic>? ?? const [];
+    final peopleItems = decoded['people'] as List<dynamic>? ?? const [];
+    final threadItems = decoded['threads'] as List<dynamic>? ?? const [];
     return DiaryWorkspace(
       notes: noteItems
           .map((item) => JournalNote.fromJson(item as Map<String, dynamic>))
@@ -127,22 +129,41 @@ class DiaryRepository {
       memories: memoryItems
           .map((item) => PersonalMemory.fromJson(item as Map<String, dynamic>))
           .toList(),
+      aboutMe: decoded['aboutMe'] as String? ?? '',
+      people: peopleItems
+          .map((item) => Person.fromJson(item as Map<String, dynamic>))
+          .toList(),
+      threads: threadItems
+          .map((item) => ChatThread.fromJson(item as Map<String, dynamic>))
+          .toList(),
     );
   }
 
   Map<String, Object?> _encodeWorkspace(DiaryWorkspace workspace) => {
     'notes': workspace.notes.map((note) => note.toJson()).toList(),
     'memories': workspace.memories.map((memory) => memory.toJson()).toList(),
+    'aboutMe': workspace.aboutMe,
+    'people': workspace.people.map((person) => person.toJson()).toList(),
+    'threads': workspace.threads.map((thread) => thread.toJson()).toList(),
   };
 
   Future<void> saveWorkspace({
     required List<JournalNote> notes,
     required List<PersonalMemory> memories,
+    String aboutMe = '',
+    List<Person> people = const [],
+    List<ChatThread> threads = const [],
   }) {
     final operation = _writeQueue.then((_) async {
       final session = _requireSession();
       final file = await dataFile();
-      final workspace = DiaryWorkspace(notes: notes, memories: memories);
+      final workspace = DiaryWorkspace(
+        notes: notes,
+        memories: memories,
+        aboutMe: aboutMe,
+        people: people,
+        threads: threads,
+      );
       await _writeEncrypted(file, session, _encodeWorkspace(workspace));
     });
     _writeQueue = operation.catchError((Object _) {});
@@ -185,6 +206,9 @@ class DiaryRepository {
           text: note.body,
           occasionDate: note.occasionDate,
           recordedAt: note.recordedAt,
+          linkedPeople: workspace.people
+              .where((person) => note.personIds.contains(person.id))
+              .toList(),
         ),
       ),
       ...workspace.memories.map(
@@ -195,6 +219,31 @@ class DiaryRepository {
           text: memory.body,
           occasionDate: null,
           recordedAt: null,
+        ),
+      ),
+      if (workspace.aboutMe.trim().isNotEmpty)
+        DiaryRecord(
+          id: 'about-me',
+          type: DiaryRecordType.profile,
+          title: 'About me',
+          text: workspace.aboutMe,
+          occasionDate: null,
+          recordedAt: null,
+        ),
+      ...workspace.people.map(
+        (person) => DiaryRecord(
+          id: person.id,
+          type: DiaryRecordType.person,
+          title: person.name,
+          text: [
+            if (person.nicknames.isNotEmpty)
+              'Nicknames: ${person.nicknames.join(', ')}',
+            if (person.emails.isNotEmpty) 'Emails: ${person.emails.join(', ')}',
+            if (person.details.trim().isNotEmpty) person.details.trim(),
+          ].join('\n'),
+          occasionDate: null,
+          recordedAt: null,
+          aliases: [...person.nicknames, ...person.emails],
         ),
       ),
     ];

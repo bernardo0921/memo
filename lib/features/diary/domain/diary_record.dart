@@ -1,4 +1,4 @@
-enum DiaryRecordType { entry, memory }
+enum DiaryRecordType { entry, memory, profile, person }
 
 class JournalNote {
   JournalNote({
@@ -8,7 +8,8 @@ class JournalNote {
     required this.updatedAt,
     required this.occasionDate,
     required this.recordedAt,
-  });
+    List<String>? personIds,
+  }) : personIds = personIds ?? [];
 
   final String id;
   String title;
@@ -16,6 +17,7 @@ class JournalNote {
   DateTime? occasionDate;
   DateTime recordedAt;
   DateTime updatedAt;
+  final List<String> personIds;
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -24,6 +26,7 @@ class JournalNote {
     'occasionDate': occasionDate?.toIso8601String(),
     'recordedAt': recordedAt.toIso8601String(),
     'updatedAt': updatedAt.toIso8601String(),
+    'personIds': personIds,
   };
 
   factory JournalNote.fromJson(Map<String, dynamic> json) {
@@ -44,8 +47,42 @@ class JournalNote {
       occasionDate: occasionDate,
       recordedAt: recordedAt,
       updatedAt: updatedAt,
+      personIds: (json['personIds'] as List<dynamic>? ?? const [])
+          .cast<String>(),
     );
   }
+}
+
+class Person {
+  Person({
+    required this.id,
+    required this.name,
+    this.nicknames = const [],
+    this.emails = const [],
+    this.details = '',
+  });
+
+  final String id;
+  String name;
+  List<String> nicknames;
+  List<String> emails;
+  String details;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'nicknames': nicknames,
+    'emails': emails,
+    'details': details,
+  };
+
+  factory Person.fromJson(Map<String, dynamic> json) => Person(
+    id: json['id'] as String,
+    name: json['name'] as String,
+    nicknames: (json['nicknames'] as List<dynamic>? ?? const []).cast<String>(),
+    emails: (json['emails'] as List<dynamic>? ?? const []).cast<String>(),
+    details: json['details'] as String? ?? '',
+  );
 }
 
 class PersonalMemory {
@@ -65,10 +102,19 @@ class PersonalMemory {
 }
 
 class DiaryWorkspace {
-  const DiaryWorkspace({required this.notes, required this.memories});
+  const DiaryWorkspace({
+    required this.notes,
+    required this.memories,
+    this.aboutMe = '',
+    this.people = const [],
+    this.threads = const [],
+  });
 
   final List<JournalNote> notes;
   final List<PersonalMemory> memories;
+  final String aboutMe;
+  final List<Person> people;
+  final List<ChatThread> threads;
 }
 
 class DiaryRecord {
@@ -79,6 +125,8 @@ class DiaryRecord {
     required this.text,
     required this.occasionDate,
     required this.recordedAt,
+    this.aliases = const [],
+    this.linkedPeople = const [],
   });
 
   final String id;
@@ -87,6 +135,8 @@ class DiaryRecord {
   final String text;
   final DateTime? occasionDate;
   final DateTime? recordedAt;
+  final List<String> aliases;
+  final List<Person> linkedPeople;
 
   String get sourceId => '${type.name}:$id';
 
@@ -117,6 +167,31 @@ class DiarySource {
   final DateTime? occasionDate;
   final DateTime? recordedAt;
   final String excerpt;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'type': type.name,
+    'title': title,
+    'occasionDate': occasionDate?.toIso8601String(),
+    'recordedAt': recordedAt?.toIso8601String(),
+    'excerpt': excerpt,
+  };
+
+  factory DiarySource.fromJson(Map<String, dynamic> json) => DiarySource(
+    id: json['id'] as String,
+    type: DiaryRecordType.values.firstWhere(
+      (type) => type.name == json['type'],
+      orElse: () => DiaryRecordType.memory,
+    ),
+    title: json['title'] as String,
+    occasionDate: json['occasionDate'] == null
+        ? null
+        : DateTime.parse(json['occasionDate'] as String),
+    recordedAt: json['recordedAt'] == null
+        ? null
+        : DateTime.parse(json['recordedAt'] as String),
+    excerpt: json['excerpt'] as String? ?? '',
+  );
 }
 
 enum DiaryDateBasis { occasion, recorded }
@@ -133,6 +208,66 @@ class AssistantMessage {
   final bool fromUser;
   final List<DiarySource> sources;
   final bool isError;
+
+  Map<String, Object?> toJson() => {
+    'text': text,
+    'fromUser': fromUser,
+    'sources': sources.map((source) => source.toJson()).toList(),
+    'isError': isError,
+  };
+
+  factory AssistantMessage.fromJson(Map<String, dynamic> json) =>
+      AssistantMessage(
+        text: json['text'] as String,
+        fromUser: json['fromUser'] as bool,
+        sources: (json['sources'] as List<dynamic>? ?? const [])
+            .map(
+              (source) => DiarySource.fromJson(source as Map<String, dynamic>),
+            )
+            .toList(),
+        isError: json['isError'] as bool? ?? false,
+      );
+}
+
+class ChatThread {
+  ChatThread({
+    required this.id,
+    required this.title,
+    required this.createdAt,
+    required this.updatedAt,
+    this.isTitleCustom = false,
+    List<AssistantMessage>? messages,
+  }) : messages = messages ?? [];
+
+  final String id;
+  String title;
+  final DateTime createdAt;
+  DateTime updatedAt;
+  bool isTitleCustom;
+  final List<AssistantMessage> messages;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'title': title,
+    'createdAt': createdAt.toIso8601String(),
+    'updatedAt': updatedAt.toIso8601String(),
+    'isTitleCustom': isTitleCustom,
+    'messages': messages.map((message) => message.toJson()).toList(),
+  };
+
+  factory ChatThread.fromJson(Map<String, dynamic> json) => ChatThread(
+    id: json['id'] as String,
+    title: json['title'] as String,
+    createdAt: DateTime.parse(json['createdAt'] as String),
+    updatedAt: DateTime.parse(json['updatedAt'] as String),
+    isTitleCustom: json['isTitleCustom'] as bool? ?? false,
+    messages: (json['messages'] as List<dynamic>? ?? const [])
+        .map(
+          (message) =>
+              AssistantMessage.fromJson(message as Map<String, dynamic>),
+        )
+        .toList(),
+  );
 }
 
 class DateRange {

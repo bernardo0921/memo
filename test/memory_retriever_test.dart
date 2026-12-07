@@ -157,4 +157,64 @@ void main() {
       expect(occasion.dateBasis, DiaryDateBasis.occasion);
     },
   );
+
+  test(
+    'matches people by nickname and brings in linked journal entries',
+    () async {
+      final person = Person(
+        id: 'alex',
+        name: 'Alex Morgan',
+        nicknames: ['AJ'],
+        emails: ['alex@example.test'],
+      );
+      await repository.saveWorkspace(
+        notes: [
+          JournalNote(
+            id: 'project-talk',
+            title: 'Project update',
+            body: 'We talked about the launch schedule.',
+            occasionDate: DateTime(2026, 12, 3),
+            recordedAt: DateTime(2026, 12, 3),
+            updatedAt: DateTime(2026, 12, 3),
+            personIds: ['alex'],
+          ),
+        ],
+        memories: const [],
+        people: [person],
+      );
+
+      final result = await MemoryRetriever(repository: repository)
+          .retrieve('What did I talk about with AJ?', DateTime(2026, 12, 7));
+
+      expect(
+        result.memories.map((item) => item.record.id),
+        containsAll(['project-talk', 'alex']),
+      );
+    },
+  );
+
+  test(
+    'does not send unrelated recent records for general questions',
+    () async {
+      await repository.saveWorkspace(
+        notes: [
+          JournalNote(
+            id: 'diary-note',
+            title: 'Weekend errands',
+            body: 'I visited the bank and bought groceries.',
+            occasionDate: DateTime(2026, 12, 6),
+            recordedAt: DateTime(2026, 12, 6),
+            updatedAt: DateTime(2026, 12, 6),
+          ),
+        ],
+        memories: const [],
+      );
+
+      final result = await MemoryRetriever(repository: repository)
+          .retrieve('Explain how rainbows form.', DateTime(2026, 12, 7));
+
+      expect(result.memories, isEmpty);
+      expect(result.usedFallback, isFalse);
+    },
+  );
 }

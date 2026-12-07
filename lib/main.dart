@@ -6,8 +6,13 @@ import 'package:material_ui/material_ui.dart';
 import 'core/ai/ai_exceptions.dart';
 import 'core/ai/local_ai_engine.dart';
 import 'features/ai_assistant/domain/ai_assistant_service.dart';
+import 'features/ai_assistant/presentation/thread_name_dialog.dart';
 import 'features/diary/data/diary_repository.dart';
 import 'features/diary/domain/diary_record.dart';
+import 'features/people/presentation/people_page.dart';
+import 'features/people/presentation/person_editor_dialog.dart';
+import 'features/people/presentation/person_link_picker.dart';
+import 'features/profile/presentation/profile_page.dart';
 import 'features/security/presentation/vault_gate.dart';
 
 void main() {
@@ -78,14 +83,17 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   late final AiAssistantService _assistantService;
   final List<JournalNote> _notes = [];
   final List<PersonalMemory> _memories = [];
+  final List<Person> _people = [];
+  final List<ChatThread> _threads = [];
   final List<AssistantMessage> _messages = [];
 
   Timer? _saveTimer;
   Timer? _idleLockTimer;
   String _activePage = 'chat';
   String? _selectedNoteId;
-  bool _contextVisible = true;
-  bool _contextOpenedOnSmallScreen = false;
+  String? _selectedPersonId;
+  String? _activeThreadId;
+  String _aboutMe = '';
   bool _isLoaded = false;
   bool _isAnswering = false;
   String? _loadError;
@@ -93,7 +101,6 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   DiaryVaultFileState _vaultFileState = DiaryVaultFileState.empty;
   DateTime? _lastActivity;
   int _sessionGeneration = 0;
-  double _contextWidth = 308;
 
   @override
   void initState() {
@@ -183,7 +190,18 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
         _memories
           ..clear()
           ..addAll(workspace.memories);
-        _messages.clear();
+        _people
+          ..clear()
+          ..addAll(workspace.people);
+        _threads
+          ..clear()
+          ..addAll(workspace.threads);
+        _aboutMe = workspace.aboutMe;
+        final latestThread = _latestThread;
+        _activeThreadId = latestThread?.id;
+        _messages
+          ..clear()
+          ..addAll(latestThread?.messages ?? const []);
         _isLoaded = true;
         _loadError = null;
         _vaultPhase = _VaultPhase.unlocked;
@@ -245,7 +263,12 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     setState(() {
       _notes.clear();
       _memories.clear();
+      _people.clear();
+      _threads.clear();
       _messages.clear();
+      _aboutMe = '';
+      _activeThreadId = null;
+      _selectedPersonId = null;
       _chatController.clear();
       _searchController.clear();
       _selectedNoteId = null;
@@ -272,6 +295,18 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
         _memories
           ..clear()
           ..addAll(workspace.memories);
+        _people
+          ..clear()
+          ..addAll(workspace.people);
+        _threads
+          ..clear()
+          ..addAll(workspace.threads);
+        _aboutMe = workspace.aboutMe;
+        final latestThread = _latestThread;
+        _activeThreadId = latestThread?.id;
+        _messages
+          ..clear()
+          ..addAll(latestThread?.messages ?? const []);
         _isLoaded = true;
       });
     } catch (error) {
@@ -289,7 +324,14 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   }
 
   Future<void> _saveData() async {
-    await _repository.saveWorkspace(notes: _notes, memories: _memories);
+    _syncActiveThread();
+    await _repository.saveWorkspace(
+      notes: _notes,
+      memories: _memories,
+      aboutMe: _aboutMe,
+      people: _people,
+      threads: _threads,
+    );
   }
 
   Future<void> _flushData() async {
@@ -334,12 +376,18 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     String? body,
     DateTime? occasionDate,
     DateTime? recordedAt,
+    List<String>? personIds,
   }) {
     setState(() {
       if (title != null) note.title = title;
       if (body != null) note.body = body;
       if (occasionDate != null) note.occasionDate = occasionDate;
       if (recordedAt != null) note.recordedAt = recordedAt;
+      if (personIds != null) {
+        note.personIds
+          ..clear()
+          ..addAll(personIds);
+      }
       note.updatedAt = DateTime.now();
     });
     _scheduleSave();
@@ -382,6 +430,129 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     _scheduleSave();
   }
 
+  ChatThread? get _latestThread {
+    if (_threads.isEmpty) return null;
+    final threads = _threads.toList()
+      ..sort((left, right) => right.updatedAt.compareTo(left.updatedAt));
+    return threads.first;
+  }
+
+  void _syncActiveThread() {
+    if (_messages.isEmpty) return;
+    final now = DateTime.now();
+    final id = _activeThreadId ?? _newId();
+    _activeThreadId = id;
+    final existingIndex = _threads.indexWhere((thread) => thread.id == id);
+    final firstUserMessage = _messages.firstWhere(
+      (message) => message.fromUser,
+      orElse: () => const AssistantMessage(text: '', fromUser: true),
+    );
+    final generatedTitle = firstUserMessage.text.trim();
+    final title = generatedTitle.length > 42
+        ? '${generatedTitle.substring(0, 39)}...'
+        : generatedTitle.isEmpty
+        ? 'New conversation'
+        : generatedTitle;
+    final existing = existingIndex < 0 ? null : _threads[existingIndex];
+    final thread = ChatThread(
+      id: id,
+      title: existing?.isTitleCustom == true ? existing!.title : title,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      isTitleCustom: existing?.isTitleCustom ?? false,
+      messages: List<AssistantMessage>.of(_messages),
+    );
+    if (existingIndex < 0) {
+      _threads.insert(0, thread);
+    } else {
+      _threads[existingIndex] = thread;
+    }
+  }
+
+  Future<void> _selectThread(ChatThread thread) async {
+    if (_isAnswering || thread.id == _activeThreadId) {
+      setState(() => _activePage = 'chat');
+      return;
+    }
+    await _flushData();
+    if (!mounted) return;
+    setState(() {
+      _activeThreadId = thread.id;
+      _messages
+        ..clear()
+        ..addAll(thread.messages);
+      _activePage = 'chat';
+    });
+  }
+
+  void _startNewThread() {
+    if (_isAnswering) return;
+    _activeThreadId = null;
+    setState(() {
+      _messages.clear();
+      _activePage = 'chat';
+    });
+  }
+
+  void _clearCurrentThread() {
+    final id = _activeThreadId;
+    setState(() {
+      _messages.clear();
+      if (id != null) _threads.removeWhere((thread) => thread.id == id);
+      _activeThreadId = null;
+    });
+    _scheduleSave();
+  }
+
+  Future<void> _renameThread(ChatThread thread) async {
+    final name = await ThreadNameDialog.show(context, thread.title);
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    setState(() {
+      thread
+        ..title = name.trim()
+        ..isTitleCustom = true
+        ..updatedAt = DateTime.now();
+    });
+    _scheduleSave();
+  }
+
+  void _deleteThread(ChatThread thread) {
+    setState(() {
+      _threads.removeWhere((item) => item.id == thread.id);
+      if (_activeThreadId == thread.id) {
+        _messages.clear();
+        _activeThreadId = null;
+      }
+    });
+    _scheduleSave();
+  }
+
+  void _savePerson(Person person) {
+    final index = _people.indexWhere((item) => item.id == person.id);
+    setState(() {
+      if (index < 0) {
+        _people.add(person);
+      } else {
+        _people[index] = person;
+      }
+      _selectedPersonId = person.id;
+    });
+    _scheduleSave();
+  }
+
+  Future<void> _addPersonToNote(JournalNote note) async {
+    final person = await PersonEditorDialog.show(context);
+    if (person == null || !mounted) return;
+    _savePerson(person);
+    _updateNote(note, personIds: [...note.personIds, person.id]);
+  }
+
+  void _togglePersonOnNote(JournalNote note, Person person) {
+    final ids = List<String>.of(note.personIds);
+    if (!ids.remove(person.id)) ids.add(person.id);
+    _updateNote(note, personIds: ids);
+  }
+
   Future<void> _sendMessage([String? suggestion]) async {
     final text = (suggestion ?? _chatController.text).trim();
     if (text.isEmpty || _isAnswering) return;
@@ -393,6 +564,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       _isAnswering = true;
     });
     try {
+      _syncActiveThread();
       await _flushData();
       final reply = await _assistantService.ask(
         question: text,
@@ -407,14 +579,18 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             sources: reply.sources,
           ),
         );
+        _syncActiveThread();
       });
+      _scheduleSave();
     } on AiCancelledException {
       if (!mounted || sessionGeneration != _sessionGeneration) return;
       setState(() {
         _messages.add(
           const AssistantMessage(text: 'Response cancelled.', fromUser: false),
         );
+        _syncActiveThread();
       });
+      _scheduleSave();
     } catch (error) {
       if (!mounted || sessionGeneration != _sessionGeneration) return;
       setState(() {
@@ -425,7 +601,9 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             isError: true,
           ),
         );
+        _syncActiveThread();
       });
+      _scheduleSave();
     } finally {
       if (mounted && sessionGeneration == _sessionGeneration) {
         setState(() => _isAnswering = false);
@@ -515,52 +693,46 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
           return KeyEventResult.ignored;
         },
         child: Scaffold(
-          body: LayoutBuilder(
-            builder: (context, constraints) {
-              final compactLayout = constraints.maxWidth < 980;
-              final showContext = _contextVisible && !compactLayout;
-              final showSmallContext =
-                  compactLayout && _contextOpenedOnSmallScreen;
-              return Row(
-                children: [
-                  _buildNavigation(constraints.maxWidth),
-                  Expanded(
-                    child: showSmallContext
-                        ? _buildContextPanel()
-                        : Column(
-                            children: [
-                              _buildTopBar(showContext, compactLayout),
-                              Expanded(
-                                child: _activePage == 'chat'
-                                    ? _buildChat()
-                                    : _buildJournal(),
-                              ),
-                            ],
-                          ),
-                  ),
-                  if (showContext) ...[
-                    GestureDetector(
-                      onHorizontalDragUpdate: (details) {
-                        setState(() {
-                          _contextWidth = (_contextWidth - details.delta.dx)
-                              .clamp(260, 440);
-                        });
-                      },
-                      child: MouseRegion(
-                        cursor: SystemMouseCursors.resizeColumn,
-                        child: Container(width: 8, color: _paper),
-                      ),
-                    ),
-                    SizedBox(width: _contextWidth, child: _buildContextPanel()),
+          body: Row(
+            children: [
+              _buildNavigation(MediaQuery.sizeOf(context).width),
+              Expanded(
+                child: Column(
+                  children: [
+                    _buildTopBar(),
+                    Expanded(child: _buildActivePage()),
                   ],
-                ],
-              );
-            },
+                ),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
+
+  Widget _buildActivePage() => switch (_activePage) {
+    'journal' => _buildJournal(),
+    'profile' => ProfilePage(
+      aboutMe: _aboutMe,
+      memories: _memories,
+      onAboutMeChanged: (value) {
+        setState(() => _aboutMe = value);
+        _scheduleSave();
+      },
+      onAddMemory: _addMemory,
+      onRemoveMemory: (memory) {
+        setState(() => _memories.remove(memory));
+        _scheduleSave();
+      },
+    ),
+    'people' => PeoplePage(
+      people: _people,
+      selectedPersonId: _selectedPersonId,
+      onSavePerson: _savePerson,
+    ),
+    _ => _buildChat(),
+  };
 
   Widget _buildNavigation(double width) {
     final compact = width < 720;
@@ -606,19 +778,6 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
               ],
             ),
           ),
-          if (!compact)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(24, 0, 0, 10),
-              child: Text(
-                'WORKSPACE',
-                style: TextStyle(
-                  color: _muted,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.1,
-                ),
-              ),
-            ),
           _navItem(
             icon: Icons.chat_bubble_outline_rounded,
             label: 'AI chat',
@@ -633,43 +792,113 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             compact: compact,
             onTap: () => setState(() => _activePage = 'journal'),
           ),
-          if (!compact) ...[
-            const SizedBox(height: 27),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 0, 14, 11),
-              child: Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'YOUR SPACE',
-                      style: TextStyle(
-                        color: _muted,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.1,
+          _navItem(
+            icon: Icons.people_outline_rounded,
+            label: 'People',
+            selected: _activePage == 'people',
+            compact: compact,
+            onTap: () => setState(() => _activePage = 'people'),
+          ),
+          _navItem(
+            icon: Icons.account_circle_outlined,
+            label: 'About me',
+            selected: _activePage == 'profile',
+            compact: compact,
+            onTap: () => setState(() => _activePage = 'profile'),
+          ),
+          if (!compact)
+            Expanded(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 24),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 0, 14, 8),
+                      child: Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'CONVERSATIONS',
+                              style: TextStyle(
+                                color: _muted,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.1,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Start a new chat',
+                            onPressed: _startNewThread,
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: 'New journal entry',
-                    onPressed: _createNote,
-                    icon: const Icon(Icons.add_rounded, size: 18),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                ],
+                    if (_threads.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(24, 2, 20, 8),
+                        child: Text(
+                          'Your saved chats will appear here.',
+                          style: TextStyle(
+                            color: _muted,
+                            fontSize: 11,
+                            height: 1.5,
+                          ),
+                        ),
+                      )
+                    else
+                      ...(_threads.toList()..sort(
+                            (left, right) =>
+                                right.updatedAt.compareTo(left.updatedAt),
+                          ))
+                          .take(8)
+                          .map(_threadItem),
+                    const SizedBox(height: 17),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 0, 14, 8),
+                      child: Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'YOUR SPACE',
+                              style: TextStyle(
+                                color: _muted,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.1,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'New journal entry',
+                            onPressed: _createNote,
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_notes.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(24, 2, 20, 8),
+                        child: Text(
+                          'Your entries will appear here.',
+                          style: TextStyle(
+                            color: _muted,
+                            fontSize: 11,
+                            height: 1.5,
+                          ),
+                        ),
+                      )
+                    else
+                      ..._notes.take(5).map(_recentNoteItem),
+                  ],
+                ),
               ),
             ),
-            if (_notes.isEmpty)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(24, 2, 20, 8),
-                child: Text(
-                  'Your entries will appear here.',
-                  style: TextStyle(color: _muted, fontSize: 12, height: 1.5),
-                ),
-              )
-            else
-              ..._notes.take(5).map((note) => _recentNoteItem(note)),
-          ],
           const Spacer(),
           Padding(
             padding: EdgeInsets.fromLTRB(compact ? 12 : 20, 12, 12, 20),
@@ -785,7 +1014,72 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildTopBar(bool showContext, bool compactLayout) {
+  Widget _threadItem(ChatThread thread) {
+    final title = thread.title.trim().isEmpty
+        ? 'New conversation'
+        : thread.title;
+    return Padding(
+      padding: const EdgeInsets.only(left: 14, right: 7),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _selectThread(thread),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.chat_bubble_outline_rounded,
+                      size: 14,
+                      color: thread.id == _activeThreadId ? _green : _muted,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: _ink,
+                          fontSize: 11,
+                          fontWeight: thread.id == _activeThreadId
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Conversation actions',
+            padding: EdgeInsets.zero,
+            iconSize: 16,
+            onSelected: (action) {
+              if (action == 'rename') _renameThread(thread);
+              if (action == 'delete') _deleteThread(thread);
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(value: 'rename', child: Text('Rename')),
+              PopupMenuItem(value: 'delete', child: Text('Delete')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    final pageTitle = switch (_activePage) {
+      'journal' => 'Journal',
+      'profile' => 'About me',
+      'people' => 'People',
+      _ => 'AI chat',
+    };
     return Container(
       height: 68,
       padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -796,7 +1090,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       child: Row(
         children: [
           Text(
-            _activePage == 'chat' ? 'A little space for you' : 'Your journal',
+            pageTitle,
             style: const TextStyle(
               color: _ink,
               fontSize: 13,
@@ -832,12 +1126,19 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 10),
+          if (_activePage == 'chat')
+            IconButton(
+              tooltip: 'Start a new conversation',
+              onPressed: _startNewThread,
+              icon: const Icon(Icons.add_comment_outlined, size: 19),
+              color: _muted,
+            ),
           if (_activePage == 'chat' && (_messages.isNotEmpty || _isAnswering))
             IconButton(
-              tooltip: _isAnswering ? 'Cancel response' : 'Clear conversation',
-              onPressed: _isAnswering
-                  ? _cancelResponse
-                  : () => setState(_messages.clear),
+              tooltip: _isAnswering
+                  ? 'Cancel response'
+                  : 'Delete this conversation',
+              onPressed: _isAnswering ? _cancelResponse : _clearCurrentThread,
               icon: Icon(
                 _isAnswering
                     ? Icons.stop_circle_outlined
@@ -851,25 +1152,6 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             onPressed: _lockVault,
             icon: const Icon(Icons.lock_outline_rounded, size: 19),
             color: _muted,
-          ),
-          IconButton(
-            tooltip: showContext || _contextOpenedOnSmallScreen
-                ? 'Hide personal context'
-                : 'Show personal context',
-            onPressed: () => setState(() {
-              if (compactLayout) {
-                _contextOpenedOnSmallScreen = !_contextOpenedOnSmallScreen;
-              } else {
-                _contextVisible = !_contextVisible;
-              }
-            }),
-            icon: Icon(
-              Icons.view_sidebar_outlined,
-              size: 19,
-              color: showContext || _contextOpenedOnSmallScreen
-                  ? _green
-                  : _muted,
-            ),
           ),
         ],
       ),
@@ -1140,10 +1422,14 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                 spacing: 7,
                 runSpacing: 7,
                 children: message.sources.map((source) {
-                  final date = source.type == DiaryRecordType.memory
-                      ? 'Memory'
-                      : 'Occasion ${source.occasionDate == null ? 'unknown' : _formatDate(source.occasionDate!)} · '
-                            'recorded ${_formatDate(source.recordedAt!)}';
+                  final date = switch (source.type) {
+                    DiaryRecordType.entry =>
+                      'Occasion ${source.occasionDate == null ? 'unknown' : _formatDate(source.occasionDate!)} · '
+                          'recorded ${source.recordedAt == null ? 'unknown' : _formatDate(source.recordedAt!)}',
+                    DiaryRecordType.memory => 'Profile note',
+                    DiaryRecordType.profile => 'Profile',
+                    DiaryRecordType.person => 'Person',
+                  };
                   return ActionChip(
                     avatar: const Icon(
                       Icons.open_in_new_rounded,
@@ -1168,14 +1454,19 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
 
   void _openSource(DiarySource source) {
     setState(() {
-      if (source.type == DiaryRecordType.entry) {
-        _selectedNoteId = source.id;
-        _activePage = 'journal';
-      } else {
-        _contextVisible = true;
-        if (MediaQuery.sizeOf(context).width < 980) {
-          _contextOpenedOnSmallScreen = true;
-        }
+      switch (source.type) {
+        case DiaryRecordType.entry:
+          _selectedNoteId = source.id;
+          _activePage = 'journal';
+          break;
+        case DiaryRecordType.person:
+          _selectedPersonId = source.id;
+          _activePage = 'people';
+          break;
+        case DiaryRecordType.profile:
+        case DiaryRecordType.memory:
+          _activePage = 'profile';
+          break;
       }
     });
   }
@@ -1543,6 +1834,14 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 7),
                     const Divider(color: _line, height: 1),
+                    PersonLinkPicker(
+                      text: '${note.title}\n${note.body}',
+                      people: _people,
+                      linkedPersonIds: note.personIds,
+                      onTogglePerson: (person) =>
+                          _togglePersonOnNote(note, person),
+                      onAddPerson: () => _addPersonToNote(note),
+                    ),
                     const SizedBox(height: 14),
                     Expanded(
                       child: TextFormField(
@@ -1592,192 +1891,6 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _buildContextPanel() {
-    return Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFFFBFBF8),
-        border: Border(left: BorderSide(color: _line)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(22, 23, 16, 14),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Your context',
-                        style: TextStyle(
-                          color: _ink,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      SizedBox(height: 3),
-                      Text(
-                        'Things you want to remember',
-                        style: TextStyle(color: _muted, fontSize: 10),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Close personal context',
-                  onPressed: () => setState(() {
-                    _contextVisible = false;
-                    _contextOpenedOnSmallScreen = false;
-                  }),
-                  icon: const Icon(Icons.close_rounded, size: 18),
-                  visualDensity: VisualDensity.compact,
-                ),
-                IconButton(
-                  tooltip: 'Add a memory',
-                  onPressed: _addMemory,
-                  icon: const Icon(Icons.add_rounded, size: 19),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 1, color: _line),
-          Expanded(
-            child: _memories.isEmpty
-                ? Padding(
-                    padding: const EdgeInsets.fromLTRB(22, 24, 22, 18),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: _paleGreen,
-                            borderRadius: BorderRadius.circular(13),
-                          ),
-                          child: const Icon(
-                            Icons.bookmark_border_rounded,
-                            size: 20,
-                            color: _green,
-                          ),
-                        ),
-                        const SizedBox(height: 17),
-                        const Text(
-                          'A little about you',
-                          style: TextStyle(
-                            color: _ink,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 7),
-                        const Text(
-                          'Keep the details that matter close at hand. Add routines, people, goals, or anything you want to remember.',
-                          style: TextStyle(
-                            color: _muted,
-                            fontSize: 11,
-                            height: 1.6,
-                          ),
-                        ),
-                        const SizedBox(height: 17),
-                        OutlinedButton.icon(
-                          onPressed: _addMemory,
-                          icon: const Icon(Icons.add_rounded, size: 16),
-                          label: const Text('Add a memory'),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: _green,
-                            side: const BorderSide(color: _line),
-                            textStyle: const TextStyle(fontSize: 11),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                : ListView.separated(
-                    padding: const EdgeInsets.all(16),
-                    itemCount: _memories.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 10),
-                    itemBuilder: (context, index) {
-                      final memory = _memories[index];
-                      return Container(
-                        padding: const EdgeInsets.fromLTRB(13, 12, 7, 12),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(11),
-                          border: Border.all(color: _line),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    memory.title,
-                                    style: const TextStyle(
-                                      color: _ink,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 5),
-                                  Text(
-                                    memory.body,
-                                    style: const TextStyle(
-                                      color: _muted,
-                                      fontSize: 11,
-                                      height: 1.5,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Remove memory',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () {
-                                setState(() => _memories.removeAt(index));
-                                _scheduleSave();
-                              },
-                              icon: const Icon(
-                                Icons.close_rounded,
-                                size: 15,
-                                color: _muted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-          ),
-          Container(
-            padding: const EdgeInsets.fromLTRB(18, 13, 18, 15),
-            decoration: const BoxDecoration(
-              border: Border(top: BorderSide(color: _line)),
-            ),
-            child: const Row(
-              children: [
-                Icon(Icons.shield_outlined, size: 14, color: _muted),
-                SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    'Your personal context stays on this device.',
-                    style: TextStyle(color: _muted, fontSize: 10, height: 1.4),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   String _formatDate(DateTime date) {
     const months = [
       'Jan',
@@ -1794,90 +1907,5 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       'Dec',
     ];
     return '${months[date.month - 1]} ${date.day}, ${date.year}';
-  }
-}
-
-class AddMemoryDialog extends StatefulWidget {
-  const AddMemoryDialog({super.key});
-
-  @override
-  State<AddMemoryDialog> createState() => _AddMemoryDialogState();
-}
-
-class _AddMemoryDialogState extends State<AddMemoryDialog> {
-  final _titleController = TextEditingController();
-  final _bodyController = TextEditingController();
-
-  @override
-  void dispose() {
-    _titleController.dispose();
-    _bodyController.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final title = _titleController.text.trim();
-    final body = _bodyController.text.trim();
-    if (title.isEmpty || body.isEmpty) return;
-    Navigator.of(context).pop(
-      PersonalMemory(
-        id: DateTime.now().microsecondsSinceEpoch.toString(),
-        title: title,
-        body: body,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: Colors.white,
-      title: const Text(
-        'Add to your context',
-        style: TextStyle(color: _ink, fontSize: 18),
-      ),
-      content: SizedBox(
-        width: 390,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _titleController,
-              autofocus: true,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: const InputDecoration(
-                labelText: 'What is it?',
-                hintText: 'e.g. My morning routine',
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _bodyController,
-              minLines: 2,
-              maxLines: 5,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: const InputDecoration(
-                labelText: 'Add a few details',
-                hintText: 'Write something you want to keep in mind...',
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _save,
-          style: FilledButton.styleFrom(
-            backgroundColor: _green,
-            foregroundColor: Colors.white,
-          ),
-          child: const Text('Save memory'),
-        ),
-      ],
-    );
   }
 }

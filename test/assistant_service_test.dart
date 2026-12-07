@@ -71,6 +71,51 @@ void main() {
     expect(reply.text, isNot(contains('You went to the bank.')));
     expect(reply.sources.single.id, 'errand');
   });
+
+  test(
+    'allows clearly labeled general knowledge without diary records',
+    () async {
+      final service = AiAssistantService(
+        repository: _InMemoryRepository(const []),
+        engine: _FixedAnswerAiEngine('Rainbows form when light is refracted.'),
+        retriever: MemoryRetriever(repository: _InMemoryRepository(const [])),
+      );
+
+      final reply = await service.ask(
+        question: 'Explain how rainbows form.',
+        conversation: const [],
+        now: DateTime(2026, 12, 7),
+      );
+
+      expect(
+        reply.text,
+        startsWith('General knowledge (not verified by your diary):'),
+      );
+      expect(reply.text, contains('Rainbows form'));
+      expect(reply.sources, isEmpty);
+    },
+  );
+
+  test(
+    'refuses unsupported personal facts without calling the model',
+    () async {
+      final repository = _InMemoryRepository(const []);
+      final service = AiAssistantService(
+        repository: repository,
+        engine: _UnusedAiEngine(),
+        retriever: MemoryRetriever(repository: repository),
+      );
+
+      final reply = await service.ask(
+        question: 'Who did I meet yesterday?',
+        conversation: const [],
+        now: DateTime(2026, 12, 7),
+      );
+
+      expect(reply.text, contains('enough information'));
+      expect(reply.sources, isEmpty);
+    },
+  );
 }
 
 class _InMemoryRepository extends DiaryRepository {
