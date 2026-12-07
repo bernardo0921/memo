@@ -85,26 +85,36 @@ class MemoryRetriever {
     }
 
     final scored = <({DiaryRecord record, int score})>[];
+    final dateCandidates = <DiaryRecord>[];
 
     for (final record in records) {
       final recordDate = dateBasis == DiaryDateBasis.recorded
           ? record.recordedAt
           : record.occasionDate;
-      if (record.type == DiaryRecordType.entry &&
-          dateRange != null &&
-          (recordDate == null || !dateRange.contains(recordDate))) {
-        continue;
+      if (record.type == DiaryRecordType.entry && dateRange != null) {
+        if (recordDate == null || !dateRange.contains(recordDate)) continue;
+        dateCandidates.add(record);
       }
 
       final score = _score(record, terms);
-      if (score > 0 ||
-          (dateRange != null && record.type == DiaryRecordType.entry)) {
+      if (score > 0) {
         scored.add((record: record, score: score));
       }
     }
 
     var usedFallback = false;
-    if (dateRange == null && scored.isEmpty && records.isNotEmpty) {
+    final hasMatchingEntry = scored.any(
+      (item) => item.record.type == DiaryRecordType.entry,
+    );
+    if (dateRange != null && !hasMatchingEntry && dateCandidates.isNotEmpty) {
+      final existingIds = scored.map((item) => item.record.sourceId).toSet();
+      scored.addAll(
+        dateCandidates
+            .where((record) => !existingIds.contains(record.sourceId))
+            .map((record) => (record: record, score: 0)),
+      );
+      usedFallback = true;
+    } else if (dateRange == null && scored.isEmpty && records.isNotEmpty) {
       final recent = records.toList()
         ..sort(
           (left, right) =>
@@ -113,8 +123,6 @@ class MemoryRetriever {
               ),
         );
       scored.addAll(recent.map((record) => (record: record, score: 0)));
-      usedFallback = true;
-    } else if (scored.isNotEmpty && scored.every((item) => item.score == 0)) {
       usedFallback = true;
     }
 

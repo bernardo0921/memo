@@ -43,6 +43,34 @@ void main() {
       expect(reply.sources.single.id, 'latest');
     },
   );
+
+  test('does not present an uncited fallback answer as fact', () async {
+    final repository = _InMemoryRepository([
+      DiaryRecord(
+        id: 'errand',
+        type: DiaryRecordType.entry,
+        title: 'A quick trip',
+        text: 'Visited the bank before lunch.',
+        occasionDate: DateTime(2026, 12, 6),
+        recordedAt: DateTime(2026, 12, 7),
+      ),
+    ]);
+    final service = AiAssistantService(
+      repository: repository,
+      engine: _FixedAnswerAiEngine('You went to the bank.'),
+      retriever: MemoryRetriever(repository: repository),
+    );
+
+    final reply = await service.ask(
+      question: 'Could you jog my memory about that outing?',
+      conversation: const [],
+      now: DateTime(2026, 12, 7),
+    );
+
+    expect(reply.text, contains('couldn’t find enough supporting detail'));
+    expect(reply.text, isNot(contains('You went to the bank.')));
+    expect(reply.sources.single.id, 'errand');
+  });
 }
 
 class _InMemoryRepository extends DiaryRepository {
@@ -59,4 +87,13 @@ class _UnusedAiEngine extends LocalAiEngine {
   Future<String> generate(String prompt) => Future.error(
     StateError('The model should not be called for this query.'),
   );
+}
+
+class _FixedAnswerAiEngine extends LocalAiEngine {
+  _FixedAnswerAiEngine(this.answer);
+
+  final String answer;
+
+  @override
+  Future<String> generate(String prompt) async => answer;
 }
