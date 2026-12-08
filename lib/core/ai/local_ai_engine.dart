@@ -3,10 +3,15 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
+import 'ai_compute_settings.dart';
 import 'ai_config.dart';
 import 'ai_exceptions.dart';
 
 class LocalAiEngine {
+  LocalAiEngine({
+    AiComputeSettings initialSettings = const AiComputeSettings(),
+  }) : _computeSettings = initialSettings;
+
   Isolate? _worker;
   ReceivePort? _responses;
   ReceivePort? _workerErrors;
@@ -16,11 +21,86 @@ class LocalAiEngine {
   final Map<int, Completer<Map<String, Object?>>> _pending = {};
   int _nextRequestId = 0;
   bool _disposed = false;
+  AiComputeSettings _computeSettings;
+  AiEngineStatus _status = const AiEngineStatus();
+
+  AiComputeSettings get computeSettings => _computeSettings;
+  AiEngineStatus get status => _status;
 
   void cancel() {
     if (_disposed) return;
     final library = DynamicLibrary.open(AiConfig.locateLibrary().absolute.path);
     library.lookupFunction<_CancelNative, _CancelDart>('memo_ai_cancel')();
+  }
+
+  Future<List<AiComputeDevice>> listComputeDevices() async {
+    if (_disposed) {
+      throw const AiEngineException('The local AI engine has been disposed.');
+    }
+    await _ensureWorker();
+    final libraryPath = AiConfig.locateLibrary().absolute.path;
+    final result = await _request({
+      'type': 'listDevices',
+      'libraryPath': libraryPath,
+    });
+    final devicesJson = result['devicesJson'] as String? ?? '[]';
+    final decoded = jsonDecode(devicesJson);
+    if (decoded is! List) return const [];
+    return decoded
+        .whereType<Map>()
+        .map((item) => AiComputeDevice.fromJson(Map<String, dynamic>.from(item)))
+        .toList();
+  }
+
+  Future<AiEngineStatus> applyComputeSettings(
+    AiComputeSettings settings, {
+    bool loadIfIdle = false,
+  }) async {
+    if (_disposed) {
+      throw const AiEngineException('The local AI engine has been disposed.');
+    }
+    _computeSettings = settings;
+    if (_initialization == null && !loadIfIdle) {
+      return _status;
+    }
+    if (_initialization != null) {
+      try {
+        await _initialization;
+      } catch (_) {
+        // Proceed with reloading using the new settings even if a previous init failed.
+      }
+    }
+    await _ensureWorker();
+    final modelPath = AiConfig.locateModel().absolute.path;
+    final libraryPath = AiConfig.locateLibrary().absolute.path;
+    final reloadFuture = _request({
+      'type': 'reload',
+      'modelPath': modelPath,
+      'libraryPath': libraryPath,
+      'deviceId': settings.deviceId,
+      'gpuLayers': settings.gpuLayers,
+    }).then((result) {
+      if (result['ok'] != true) {
+        throw AiEngineException(
+          result['error'] as String? ?? 'Could not reload the local model.',
+        );
+      }
+      _status = AiEngineStatus(
+        isLoaded: true,
+        activeDeviceName: result['activeDeviceName'] as String? ?? 'CPU',
+        offloadedLayers: (result['offloadedLayers'] as int?) ?? 0,
+        totalLayers: (result['totalLayers'] as int?) ?? 0,
+      );
+    });
+    _initialization = reloadFuture;
+    try {
+      await reloadFuture;
+      return _status;
+    } catch (_) {
+      _initialization = null;
+      _status = const AiEngineStatus();
+      rethrow;
+    }
   }
 
   Future<void> initialize() async {
@@ -70,6 +150,7 @@ class LocalAiEngine {
     _workerErrors?.close();
     _worker = null;
     _commands = null;
+    _status = const AiEngineStatus();
   }
 
   Future<void> _startAndInitialize() async {
@@ -80,12 +161,20 @@ class LocalAiEngine {
       'type': 'initialize',
       'modelPath': modelPath,
       'libraryPath': libraryPath,
+      'deviceId': _computeSettings.deviceId,
+      'gpuLayers': _computeSettings.gpuLayers,
     });
     if (result['ok'] != true) {
       throw AiEngineException(
         result['error'] as String? ?? 'Could not initialize the local model.',
       );
     }
+    _status = AiEngineStatus(
+      isLoaded: true,
+      activeDeviceName: result['activeDeviceName'] as String? ?? 'CPU',
+      offloadedLayers: (result['offloadedLayers'] as int?) ?? 0,
+      totalLayers: (result['totalLayers'] as int?) ?? 0,
+    );
   }
 
   Future<void> _ensureWorker() {
@@ -172,12 +261,43 @@ void _aiWorkerMain(SendPort parentPort) {
     if (id is! int) return;
     try {
       switch (request['type']) {
+        case 'listDevices':
+          final devicesJson = LocalAiNative.listDevices(
+            request['libraryPath']! as String,
+          );
+          parentPort.send({'id': id, 'devicesJson': devicesJson});
+          break;
         case 'initialize':
           native ??= LocalAiNative.open(
             request['libraryPath']! as String,
             request['modelPath']! as String,
+            deviceId: request['deviceId'] as String? ?? AiComputeSettings.autoDeviceId,
+            gpuLayers: request['gpuLayers'] as int? ?? AiComputeSettings.autoGpuLayers,
           );
-          parentPort.send({'id': id, 'ok': true});
+          parentPort.send({
+            'id': id,
+            'ok': true,
+            'activeDeviceName': native!.activeDeviceName,
+            'offloadedLayers': native!.offloadedLayers,
+            'totalLayers': native!.totalLayers,
+          });
+          break;
+        case 'reload':
+          native?.dispose();
+          native = null;
+          native = LocalAiNative.open(
+            request['libraryPath']! as String,
+            request['modelPath']! as String,
+            deviceId: request['deviceId'] as String? ?? AiComputeSettings.autoDeviceId,
+            gpuLayers: request['gpuLayers'] as int? ?? AiComputeSettings.autoGpuLayers,
+          );
+          parentPort.send({
+            'id': id,
+            'ok': true,
+            'activeDeviceName': native!.activeDeviceName,
+            'offloadedLayers': native!.offloadedLayers,
+            'totalLayers': native!.totalLayers,
+          });
           break;
         case 'generate':
           final engine = native;
@@ -210,10 +330,19 @@ void _aiWorkerMain(SendPort parentPort) {
 }
 
 class LocalAiNative {
-  LocalAiNative._(this._library, this._handle);
+  LocalAiNative._(
+    this._library,
+    this._handle, {
+    required this.activeDeviceName,
+    required this.offloadedLayers,
+    required this.totalLayers,
+  });
 
   final DynamicLibrary _library;
   final Pointer<Void> _handle;
+  final String activeDeviceName;
+  final int offloadedLayers;
+  final int totalLayers;
 
   late final _AllocateDart _allocate = _library
       .lookupFunction<_AllocateNative, _AllocateDart>('memo_ai_allocate');
@@ -224,26 +353,91 @@ class LocalAiNative {
   late final _DestroyDart _destroy = _library
       .lookupFunction<_DestroyNative, _DestroyDart>('memo_ai_destroy');
 
-  static LocalAiNative open(String libraryPath, String modelPath) {
+  static String listDevices(String libraryPath) {
     final library = DynamicLibrary.open(libraryPath);
     final allocate = library
         .lookupFunction<_AllocateNative, _AllocateDart>('memo_ai_allocate');
     final release = library
         .lookupFunction<_ReleaseNative, _ReleaseDart>('memo_ai_release');
-    final create = library.lookupFunction<_CreateNative, _CreateDart>(
-      'memo_ai_create',
-    );
-    final error = allocate(2048);
-    final path = _allocateCString(allocate, modelPath);
+    final listDevicesFn = library
+        .lookupFunction<_ListDevicesNative, _ListDevicesDart>(
+          'memo_ai_list_devices',
+        );
+    const outputCapacity = 16 * 1024;
+    const errorCapacity = 2048;
+    final output = allocate(outputCapacity);
+    final error = allocate(errorCapacity);
     try {
-      error.asTypedList(2048).fillRange(0, 2048, 0);
-      final handle = create(path, error, 2048);
-      if (handle == nullptr) {
-        throw AiEngineException(_readCString(error, 2048));
+      output.asTypedList(outputCapacity).fillRange(0, outputCapacity, 0);
+      error.asTypedList(errorCapacity).fillRange(0, errorCapacity, 0);
+      final result = listDevicesFn(output, outputCapacity, error, errorCapacity);
+      if (result != 0) {
+        throw AiEngineException(_readCString(error, errorCapacity));
       }
-      return LocalAiNative._(library, handle);
+      return _readCString(output, outputCapacity);
+    } finally {
+      release(output.cast());
+      release(error.cast());
+    }
+  }
+
+  static LocalAiNative open(
+    String libraryPath,
+    String modelPath, {
+    String deviceId = AiComputeSettings.autoDeviceId,
+    int gpuLayers = AiComputeSettings.autoGpuLayers,
+  }) {
+    final library = DynamicLibrary.open(libraryPath);
+    final allocate = library
+        .lookupFunction<_AllocateNative, _AllocateDart>('memo_ai_allocate');
+    final release = library
+        .lookupFunction<_ReleaseNative, _ReleaseDart>('memo_ai_release');
+    final createWithConfig = library
+        .lookupFunction<_CreateWithConfigNative, _CreateWithConfigDart>(
+          'memo_ai_create_with_config',
+        );
+    const errorCapacity = 2048;
+    const activeDeviceCapacity = 512;
+    final error = allocate(errorCapacity);
+    final path = _allocateCString(allocate, modelPath);
+    final deviceName = _allocateCString(allocate, deviceId);
+    final outOffloaded = allocate(4).cast<Int32>();
+    final outTotal = allocate(4).cast<Int32>();
+    final activeDevice = allocate(activeDeviceCapacity);
+    try {
+      error.asTypedList(errorCapacity).fillRange(0, errorCapacity, 0);
+      activeDevice
+          .asTypedList(activeDeviceCapacity)
+          .fillRange(0, activeDeviceCapacity, 0);
+      outOffloaded.value = 0;
+      outTotal.value = 0;
+      final handle = createWithConfig(
+        path,
+        deviceName,
+        gpuLayers,
+        outOffloaded,
+        outTotal,
+        activeDevice,
+        activeDeviceCapacity,
+        error,
+        errorCapacity,
+      );
+      if (handle == nullptr) {
+        throw AiEngineException(_readCString(error, errorCapacity));
+      }
+      return LocalAiNative._(
+        library,
+        handle,
+        activeDeviceName: _readCString(activeDevice, activeDeviceCapacity),
+        offloadedLayers: outOffloaded.value,
+        totalLayers: outTotal.value,
+      );
     } finally {
       release(path.cast());
+      release(deviceName.cast());
+      release(outOffloaded.cast());
+      release(outTotal.cast());
+      release(activeDevice.cast());
       release(error.cast());
     }
   }
@@ -303,13 +497,34 @@ typedef _AllocateNative = Pointer<Uint8> Function(Uint64);
 typedef _AllocateDart = Pointer<Uint8> Function(int);
 typedef _ReleaseNative = Void Function(Pointer<Void>);
 typedef _ReleaseDart = void Function(Pointer<Void>);
-typedef _CreateNative =
-    Pointer<Void> Function(Pointer<Uint8>, Pointer<Uint8>, Int32);
-typedef _CreateDart = Pointer<Void> Function(
-  Pointer<Uint8>,
-  Pointer<Uint8>,
-  int,
-);
+typedef _ListDevicesNative =
+    Int32 Function(Pointer<Uint8>, Int32, Pointer<Uint8>, Int32);
+typedef _ListDevicesDart =
+    int Function(Pointer<Uint8>, int, Pointer<Uint8>, int);
+typedef _CreateWithConfigNative =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Int32,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Uint8>,
+      Int32,
+      Pointer<Uint8>,
+      Int32,
+    );
+typedef _CreateWithConfigDart =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      int,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Uint8>,
+      int,
+      Pointer<Uint8>,
+      int,
+    );
 typedef _GenerateNative =
     Int32 Function(
       Pointer<Void>,

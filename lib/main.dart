@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'core/ai/ai_compute_settings.dart';
 import 'core/ai/ai_exceptions.dart';
 import 'core/ai/local_ai_engine.dart';
 import 'features/ai_assistant/domain/ai_assistant_service.dart';
@@ -14,6 +15,7 @@ import 'features/people/presentation/person_editor_dialog.dart';
 import 'features/people/presentation/person_link_picker.dart';
 import 'features/profile/presentation/profile_page.dart';
 import 'features/security/presentation/vault_gate.dart';
+import 'features/settings/presentation/settings_page.dart';
 
 void main() {
   runApp(const MemoApp());
@@ -80,6 +82,8 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   final _searchController = TextEditingController();
   final _chatScrollController = ScrollController();
   final _repository = DiaryRepository();
+  final _settingsStore = AiSettingsStore();
+  late final LocalAiEngine _aiEngine;
   late final AiAssistantService _assistantService;
   final List<JournalNote> _notes = [];
   final List<PersonalMemory> _memories = [];
@@ -101,15 +105,22 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   DiaryVaultFileState _vaultFileState = DiaryVaultFileState.empty;
   DateTime? _lastActivity;
   int _sessionGeneration = 0;
+  AiComputeSettings _aiSettings = const AiComputeSettings();
+  List<AiComputeDevice> _computeDevices = const [];
+  bool _isLoadingDevices = false;
+  String? _deviceLoadError;
+  bool _isApplyingAiSettings = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _aiEngine = LocalAiEngine();
     _assistantService = AiAssistantService(
       repository: _repository,
-      engine: LocalAiEngine(),
+      engine: _aiEngine,
     );
+    unawaited(_loadAiSettings());
     _prepareVault();
   }
 
@@ -711,6 +722,54 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _loadAiSettings() async {
+    final loaded = await _settingsStore.load();
+    await _aiEngine.applyComputeSettings(loaded, loadIfIdle: false);
+    if (!mounted) return;
+    setState(() => _aiSettings = loaded);
+  }
+
+  Future<void> _refreshComputeDevices() async {
+    if (_isLoadingDevices) return;
+    setState(() {
+      _isLoadingDevices = true;
+      _deviceLoadError = null;
+    });
+    try {
+      final devices = await _aiEngine.listComputeDevices();
+      if (!mounted) return;
+      setState(() => _computeDevices = devices);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _deviceLoadError = error.toString());
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingDevices = false);
+      }
+    }
+  }
+
+  Future<void> _applyAiSettings(AiComputeSettings next) async {
+    setState(() => _isApplyingAiSettings = true);
+    try {
+      await _settingsStore.save(next);
+      await _aiEngine.applyComputeSettings(next, loadIfIdle: true);
+      if (!mounted) return;
+      setState(() => _aiSettings = next);
+    } finally {
+      if (mounted) {
+        setState(() => _isApplyingAiSettings = false);
+      }
+    }
+  }
+
+  void _openSettingsPage() {
+    setState(() => _activePage = 'settings');
+    if (_computeDevices.isEmpty && !_isLoadingDevices) {
+      unawaited(_refreshComputeDevices());
+    }
+  }
+
   Widget _buildActivePage() => switch (_activePage) {
     'journal' => _buildJournal(),
     'profile' => ProfilePage(
@@ -730,6 +789,17 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       people: _people,
       selectedPersonId: _selectedPersonId,
       onSavePerson: _savePerson,
+    ),
+    'settings' => SettingsPage(
+      devices: _computeDevices,
+      isLoadingDevices: _isLoadingDevices,
+      deviceLoadError: _deviceLoadError,
+      settings: _aiSettings,
+      engineStatus: _aiEngine.status,
+      isApplying: _isApplyingAiSettings,
+      isBusy: _isAnswering,
+      onRefreshDevices: _refreshComputeDevices,
+      onApplySettings: _applyAiSettings,
     ),
     _ => _buildChat(),
   };
@@ -805,6 +875,13 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
             selected: _activePage == 'profile',
             compact: compact,
             onTap: () => setState(() => _activePage = 'profile'),
+          ),
+          _navItem(
+            icon: Icons.tune_rounded,
+            label: 'Settings',
+            selected: _activePage == 'settings',
+            compact: compact,
+            onTap: _openSettingsPage,
           ),
           if (!compact)
             Expanded(
@@ -1078,8 +1155,17 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       'journal' => 'Journal',
       'profile' => 'About me',
       'people' => 'People',
+      'settings' => 'Settings',
       _ => 'AI chat',
     };
+    final engineStatus = _aiEngine.status;
+    final statusLabel = _isAnswering
+        ? 'Working locally'
+        : engineStatus.isLoaded && engineStatus.offloadedLayers > 0
+        ? 'GPU · ${engineStatus.offloadedLayers}/${engineStatus.totalLayers} layers'
+        : engineStatus.isLoaded
+        ? 'CPU · on-device'
+        : 'On-device AI · no cloud';
     return Container(
       height: 68,
       padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -1119,7 +1205,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                   const Icon(Icons.circle, size: 7, color: _green),
                 const SizedBox(width: 7),
                 Text(
-                  _isAnswering ? 'Working locally' : 'On-device AI · no cloud',
+                  statusLabel,
                   style: const TextStyle(color: _muted, fontSize: 11),
                 ),
               ],
