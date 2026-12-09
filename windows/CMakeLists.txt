@@ -112,6 +112,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(llama_cpp)
 
+# ggml passes optional gradient accumulator pointers to bool parameters; MSVC
+# warns about those intentional pointer-to-bool conversions in ggml-base.
+if(MSVC AND TARGET ggml-base)
+  target_compile_options(ggml-base PRIVATE /wd4047 /wd4024)
+endif()
+
 set_property(DIRECTORY PROPERTY EP_BASE "")
 
 # Application build; see runner/CMakeLists.txt.

@@ -2,6 +2,7 @@ import '../../../core/ai/local_ai_engine.dart';
 import '../../diary/data/diary_repository.dart';
 import '../../diary/domain/diary_record.dart';
 import 'memory_retriever.dart';
+import 'intent_classifier.dart';
 import 'prompt_builder.dart';
 
 class AssistantReply {
@@ -16,11 +17,13 @@ class AiAssistantService {
     required DiaryRepository repository,
     required this._engine,
     MemoryRetriever? retriever,
+    this._intentClassifier = const IntentClassifier(),
     this._promptBuilder = const PromptBuilder(),
   }) : _retriever = retriever ?? MemoryRetriever(repository: repository);
 
   final LocalAiEngine _engine;
   final MemoryRetriever _retriever;
+  final IntentClassifier _intentClassifier;
   final PromptBuilder _promptBuilder;
 
   Future<void> initialize() => _engine.initialize();
@@ -32,11 +35,34 @@ class AiAssistantService {
     DateTime? now,
   }) async {
     final localNow = now ?? DateTime.now();
-    final retrieval = await _retriever.retrieve(
-      question,
-      localNow,
-      conversation: conversation,
-    );
+    final intent = _intentClassifier.classify(question);
+
+    if (intent == AssistantIntent.greeting) {
+      return const AssistantReply(
+        text: 'Hi! I can help you look through your journal or talk something through.',
+        sources: [],
+      );
+    }
+    if (intent == AssistantIntent.deviceDateTime) {
+      return AssistantReply(
+        text:
+            'It is currently ${_formatDateTime(localNow)} (local system time).',
+        sources: const [],
+      );
+    }
+
+    final retrieval = intent == AssistantIntent.journalLookup
+        ? await _retriever.retrieve(
+            question,
+            localNow,
+            conversation: conversation,
+          )
+        : RetrievalResult(
+            question: question,
+            dateRange: null,
+            dateBasis: DiaryDateBasis.occasion,
+            memories: const [],
+          );
 
     if (retrieval.requestsLatestRecordedDate) {
       if (retrieval.memories.isEmpty) {
@@ -56,7 +82,8 @@ class AiAssistantService {
 
     if (_asksForSystemDateTime(question) && retrieval.memories.isEmpty) {
       return AssistantReply(
-        text: 'It is currently ${_formatDateTime(localNow)} (local system time).',
+        text:
+            'It is currently ${_formatDateTime(localNow)} (local system time).',
         sources: const [],
       );
     }
@@ -64,27 +91,26 @@ class AiAssistantService {
     final referencesCurrentConversation = _asksAboutCurrentConversation(
       question,
     );
-    final requiresPersonalEvidence = _requiresPersonalEvidence(
-      question,
-      retrieval,
-      referencesCurrentConversation,
-    );
+    final requiresPersonalEvidence =
+        intent == AssistantIntent.journalLookup ||
+        _requiresPersonalEvidence(
+          question,
+          retrieval,
+          referencesCurrentConversation,
+        );
 
     if (retrieval.memories.isEmpty && requiresPersonalEvidence) {
       final range = retrieval.dateRange;
       if (range == null) {
         return const AssistantReply(
-          text:
-              'I couldn’t find saved information that is enough to answer that personal question.',
+          text: 'I couldn’t find saved information that is enough to answer that personal question.',
           sources: [],
         );
       }
       if (retrieval.mismatchedOccasionDates.isNotEmpty) {
-        final uniqueDates = retrieval.mismatchedOccasionDates
-            .map(_formatDate)
-            .toSet()
-            .toList()
-          ..sort();
+        final uniqueDates =
+            retrieval.mismatchedOccasionDates.map(_formatDate).toSet().toList()
+              ..sort();
         final count = retrieval.mismatchedOccasionDates.length;
         return AssistantReply(
           text:

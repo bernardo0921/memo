@@ -29,6 +29,101 @@ const _line = Color(0xFFE8E9E2);
 const _green = Color(0xFF536B55);
 const _paleGreen = Color(0xFFEAF0E8);
 
+class _JournalTextController extends TextEditingController {
+  _JournalTextController({super.text});
+
+  static const _hiddenMarker = TextStyle(
+    color: Colors.transparent,
+    fontSize: 0.01,
+    height: 0.01,
+  );
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final spans = <InlineSpan>[];
+    final lines = text.split('\n');
+    for (var index = 0; index < lines.length; index++) {
+      final line = lines[index];
+      var content = line;
+      var lineStyle = style;
+      if (line.startsWith('## ')) {
+        spans.add(const TextSpan(text: '## ', style: _hiddenMarker));
+        content = line.substring(3);
+        lineStyle = style?.merge(
+          const TextStyle(
+            fontSize: 19,
+            height: 1.4,
+            fontWeight: FontWeight.w600,
+          ),
+        );
+      } else if (line.startsWith('- ')) {
+        // Keep a two-character prefix so text offsets still match the source.
+        spans.add(
+          TextSpan(
+            text: '\u2022 ',
+            style: style?.merge(
+              const TextStyle(color: _green, fontWeight: FontWeight.w700),
+            ),
+          ),
+        );
+        content = line.substring(2);
+      } else if (line.startsWith('> ')) {
+        spans.add(const TextSpan(text: '> ', style: _hiddenMarker));
+        content = line.substring(2);
+        lineStyle = style?.merge(
+          const TextStyle(color: _muted, fontStyle: FontStyle.italic),
+        );
+      }
+
+      spans.addAll(_inlineSpans(content, lineStyle));
+      if (index < lines.length - 1) {
+        spans.add(TextSpan(text: '\n', style: style));
+      }
+    }
+    return TextSpan(style: style, children: spans);
+  }
+
+  List<InlineSpan> _inlineSpans(String value, TextStyle? baseStyle) {
+    final spans = <InlineSpan>[];
+    final pattern = RegExp(r'\*\*(.+?)\*\*|\*(.+?)\*');
+    var offset = 0;
+    for (final match in pattern.allMatches(value)) {
+      if (match.start > offset) {
+        spans.add(
+          TextSpan(
+            text: value.substring(offset, match.start),
+            style: baseStyle,
+          ),
+        );
+      }
+      final bold = match.group(1);
+      final marker = bold == null ? '*' : '**';
+      spans.add(TextSpan(text: marker, style: _hiddenMarker));
+      spans.add(
+        TextSpan(
+          text: bold ?? match.group(2),
+          style: baseStyle?.merge(
+            TextStyle(
+              fontWeight: bold == null ? null : FontWeight.w700,
+              fontStyle: bold == null ? FontStyle.italic : null,
+            ),
+          ),
+        ),
+      );
+      spans.add(TextSpan(text: marker, style: _hiddenMarker));
+      offset = match.end;
+    }
+    if (offset < value.length) {
+      spans.add(TextSpan(text: value.substring(offset), style: baseStyle));
+    }
+    return spans;
+  }
+}
+
 enum _VaultPhase { initializing, setup, locked, unlocked, error }
 
 class MemoApp extends StatelessWidget {
@@ -82,6 +177,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   final _chatFocusNode = FocusNode();
   final _searchController = TextEditingController();
   final _chatScrollController = ScrollController();
+  final Map<String, _JournalTextController> _noteBodyControllers = {};
   final _repository = DiaryRepository();
   final _settingsStore = AiSettingsStore();
   late final LocalAiEngine _aiEngine;
@@ -154,6 +250,9 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     _chatFocusNode.dispose();
     _searchController.dispose();
     _chatScrollController.dispose();
+    for (final controller in _noteBodyControllers.values) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
@@ -1535,6 +1634,34 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 7),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    message.fromUser
+                        ? Icons.person_outline_rounded
+                        : Icons.auto_awesome_rounded,
+                    size: 13,
+                    color: message.fromUser
+                        ? Colors.white.withValues(alpha: 0.8)
+                        : _green,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    message.fromUser ? 'You' : 'Memo · on-device',
+                    style: TextStyle(
+                      color: message.fromUser
+                          ? Colors.white.withValues(alpha: 0.8)
+                          : _muted,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
             Text(
               message.text,
               style: TextStyle(
@@ -1646,20 +1773,31 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Expanded(
-                      child: TextField(
-                        controller: _chatController,
-                        focusNode: _chatFocusNode,
-                        readOnly: _isAnswering,
-                        minLines: 1,
-                        maxLines: 5,
-                        textCapitalization: TextCapitalization.sentences,
-                        onSubmitted: (_) => _sendMessage(),
-                        decoration: const InputDecoration(
-                          hintText:
-                              'Write a thought, or ask yourself a question...',
-                          hintStyle: TextStyle(color: _muted, fontSize: 13),
-                          border: InputBorder.none,
-                          contentPadding: EdgeInsets.symmetric(vertical: 11),
+                      child: Focus(
+                        onKeyEvent: (node, event) {
+                          if (event is KeyDownEvent &&
+                              event.logicalKey == LogicalKeyboardKey.enter &&
+                              !HardwareKeyboard.instance.isShiftPressed) {
+                            if (!_isAnswering) _sendMessage();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: TextField(
+                          controller: _chatController,
+                          focusNode: _chatFocusNode,
+                          readOnly: _isAnswering,
+                          minLines: 1,
+                          maxLines: 5,
+                          textCapitalization: TextCapitalization.sentences,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _sendMessage(),
+                          decoration: const InputDecoration(
+                            hintText: 'Write a thought, or ask yourself a question...',
+                            hintStyle: TextStyle(color: _muted, fontSize: 13),
+                            border: InputBorder.none,
+                            contentPadding: EdgeInsets.symmetric(vertical: 11),
+                          ),
                         ),
                       ),
                     ),
@@ -1903,6 +2041,10 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   }
 
   Widget _buildNoteEditor(JournalNote note) {
+    final bodyController = _noteBodyControllers.putIfAbsent(
+      note.id,
+      () => _JournalTextController(text: note.body),
+    );
     return Column(
       children: [
         Padding(
@@ -1978,10 +2120,40 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                       onAddPerson: () => _addPersonToNote(note),
                     ),
                     const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        _formatAction(
+                          'Bold',
+                          Icons.format_bold_rounded,
+                          () => _wrapSelection(bodyController, '**'),
+                        ),
+                        _formatAction(
+                          'Italic',
+                          Icons.format_italic_rounded,
+                          () => _wrapSelection(bodyController, '*'),
+                        ),
+                        _formatAction(
+                          'Heading',
+                          Icons.title_rounded,
+                          () => _prefixLines(bodyController, '## '),
+                        ),
+                        _formatAction(
+                          'Bullet list',
+                          Icons.format_list_bulleted_rounded,
+                          () => _prefixLines(bodyController, '- '),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${note.body.trim().isEmpty ? 0 : note.body.trim().split(RegExp(r'\s+')).length} words',
+                          style: const TextStyle(color: _muted, fontSize: 10),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
                     Expanded(
                       child: TextFormField(
                         key: ValueKey('note-body-${note.id}'),
-                        initialValue: note.body,
+                        controller: bodyController,
                         onChanged: (value) => _updateNote(note, body: value),
                         expands: true,
                         minLines: null,
@@ -2007,6 +2179,64 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
         ),
       ],
     );
+  }
+
+  Widget _formatAction(String label, IconData icon, VoidCallback onPressed) =>
+      Tooltip(
+        message: label,
+        child: IconButton(
+          onPressed: onPressed,
+          icon: Icon(icon, size: 17),
+          color: _muted,
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+        ),
+      );
+
+  void _wrapSelection(TextEditingController controller, String marker) {
+    final value = controller.value;
+    final selection = value.selection;
+    final start = selection.isValid ? selection.start : value.text.length;
+    final end = selection.isValid ? selection.end : value.text.length;
+    final selected = value.text.substring(start, end);
+    final replacement = '$marker${selected.isEmpty ? 'text' : selected}$marker';
+    final text = value.text.replaceRange(start, end, replacement);
+    controller.value = TextEditingValue(
+      text: text,
+      selection: selected.isEmpty
+          ? TextSelection.collapsed(offset: start + marker.length)
+          : TextSelection.collapsed(offset: start + replacement.length),
+    );
+    final note = _notes
+        .where((item) => _noteBodyControllers[item.id] == controller)
+        .firstOrNull;
+    if (note != null) _updateNote(note, body: text);
+  }
+
+  void _prefixLines(TextEditingController controller, String prefix) {
+    final value = controller.value;
+    final selection = value.selection;
+    final start = selection.isValid ? selection.start : value.text.length;
+    final end = selection.isValid ? selection.end : value.text.length;
+    final lineStart = value.text.lastIndexOf('\n', start - 1) + 1;
+    final lineEndIndex = value.text.indexOf('\n', end);
+    final lineEnd = lineEndIndex < 0 ? value.text.length : lineEndIndex;
+    final selectedLines = value.text.substring(lineStart, lineEnd);
+    final replacement = selectedLines
+        .split('\n')
+        .map((line) => '$prefix$line')
+        .join('\n');
+    final text = value.text.replaceRange(lineStart, lineEnd, replacement);
+    controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(
+        offset: lineStart + replacement.length,
+      ),
+    );
+    final note = _notes
+        .where((item) => _noteBodyControllers[item.id] == controller)
+        .firstOrNull;
+    if (note != null) _updateNote(note, body: text);
   }
 
   Widget _dateControl(
