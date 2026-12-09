@@ -10,6 +10,7 @@ class AiConfig {
   static const contextSize = 4096;
   static const maxGeneratedTokens = 384;
   static const maxRetrievedRecords = 6;
+  static const maxSummaryRetrievedRecords = 12;
 
   static File locateModel() {
     final executableDirectory = File(Platform.resolvedExecutable).parent;

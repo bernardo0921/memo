@@ -25,16 +25,22 @@ class RetrievalResult {
     required this.dateRange,
     required this.dateBasis,
     required this.memories,
+    this.dateRanges = const [],
+    this.mismatchedOccasionDates = const [],
     this.usedFallback = false,
     this.requestsLatestRecordedDate = false,
+    this.isSummaryQuery = false,
   });
 
   final String question;
   final DateRange? dateRange;
+  final List<DateRange> dateRanges;
   final DiaryDateBasis dateBasis;
   final List<RetrievedMemory> memories;
+  final List<DateTime> mismatchedOccasionDates;
   final bool usedFallback;
   final bool requestsLatestRecordedDate;
+  final bool isSummaryQuery;
 
   List<DiarySource> get sources =>
       memories.map((item) => item.toSource()).toList();
@@ -49,15 +55,23 @@ class MemoryRetriever {
   final DiaryRepository _repository;
   final DateResolver _dateResolver;
 
-  Future<RetrievalResult> retrieve(String question, DateTime localNow) async {
-    final dateRange = _dateResolver.resolve(question, localNow);
+  Future<RetrievalResult> retrieve(
+    String question,
+    DateTime localNow, {
+    List<AssistantMessage> conversation = const [],
+  }) async {
+    var dateRanges = _dateResolver.resolveAll(question, localNow);
+    var dateRange = _dateResolver.resolve(question, localNow);
     final dateBasis = _usesRecordedDate(question)
         ? DiaryDateBasis.recorded
         : DiaryDateBasis.occasion;
-    final terms = _searchTerms(question);
+    final isSummaryQuery = _isSummaryQuestion(question);
+
+    var terms = _searchTerms(question, stripDateWords: dateRanges.isNotEmpty);
     if (dateBasis == DiaryDateBasis.recorded) {
       terms.removeAll(_recordedDateTerms.map(_normalize));
     }
+
     final records = await _repository.loadRecords();
     final requestsLatestRecordedDate =
         dateRange == null && _asksLatestRecordedDate(question);
@@ -84,15 +98,54 @@ class MemoryRetriever {
       );
     }
 
+    // Carry forward topic/date context for short follow-up questions in chat.
+    if (dateRanges.isEmpty &&
+        terms.isEmpty &&
+        !_mentionsAnyPerson(question, records) &&
+        _looksLikeFollowUp(question) &&
+        conversation.isNotEmpty) {
+      final priorUser = conversation.reversed
+          .where((msg) => msg.fromUser && msg.text.trim().isNotEmpty)
+          .take(2);
+      for (final previous in priorUser) {
+        final prevRanges = _dateResolver.resolveAll(previous.text, localNow);
+        final prevTerms = _searchTerms(
+          previous.text,
+          stripDateWords: prevRanges.isNotEmpty,
+        );
+        if (prevRanges.isNotEmpty ||
+            prevTerms.isNotEmpty ||
+            _mentionsAnyPerson(previous.text, records)) {
+          dateRanges = prevRanges;
+          dateRange = _dateResolver.resolve(previous.text, localNow);
+          terms = prevTerms;
+          break;
+        }
+      }
+    }
+
     final scored = <({DiaryRecord record, int score})>[];
     final dateCandidates = <DiaryRecord>[];
+    final mismatchedOccasionDates = <DateTime>[];
 
     for (final record in records) {
       final recordDate = dateBasis == DiaryDateBasis.recorded
           ? record.recordedAt
           : record.occasionDate;
-      if (record.type == DiaryRecordType.entry && dateRange != null) {
-        if (recordDate == null || !dateRange.contains(recordDate)) continue;
+
+      if (record.type == DiaryRecordType.entry && dateRanges.isNotEmpty) {
+        final inRange =
+            recordDate != null &&
+            dateRanges.any((range) => range.contains(recordDate));
+        if (!inRange) {
+          if (dateBasis == DiaryDateBasis.occasion &&
+              record.recordedAt != null &&
+              dateRanges.any((range) => range.contains(record.recordedAt!)) &&
+              record.occasionDate != null) {
+            mismatchedOccasionDates.add(record.occasionDate!);
+          }
+          continue;
+        }
         dateCandidates.add(record);
       }
 
@@ -106,23 +159,34 @@ class MemoryRetriever {
     final hasMatchingEntry = scored.any(
       (item) => item.record.type == DiaryRecordType.entry,
     );
-    if (dateRange != null && !hasMatchingEntry && dateCandidates.isNotEmpty) {
-      final existingIds = scored.map((item) => item.record.sourceId).toSet();
-      scored.addAll(
-        dateCandidates
-            .where((record) => !existingIds.contains(record.sourceId))
-            .map((record) => (record: record, score: 0)),
-      );
-      usedFallback = true;
-    } else if (dateRange == null &&
-        scored.isEmpty &&
+
+    if (dateRanges.isNotEmpty) {
+      if (terms.isEmpty && dateCandidates.isNotEmpty) {
+        // Summary / open-ended date queries ("Summarise my day", "What happened yesterday?")
+        // directly match every entry in the requested date range(s).
+        final existingIds = scored.map((item) => item.record.sourceId).toSet();
+        scored.addAll(
+          dateCandidates
+              .where((record) => !existingIds.contains(record.sourceId))
+              .map((record) => (record: record, score: 10)),
+        );
+      } else if (!hasMatchingEntry && dateCandidates.isNotEmpty) {
+        final existingIds = scored.map((item) => item.record.sourceId).toSet();
+        scored.addAll(
+          dateCandidates
+              .where((record) => !existingIds.contains(record.sourceId))
+              .map((record) => (record: record, score: 0)),
+        );
+        usedFallback = true;
+      }
+    } else if (scored.isEmpty &&
         records.isNotEmpty &&
         _shouldUseRecentFallback(question)) {
       final recent = records.toList()
         ..sort(
           (left, right) =>
-              (right.recordedAt ?? right.occasionDate ?? DateTime(1)).compareTo(
-                left.recordedAt ?? left.occasionDate ?? DateTime(1),
+              (right.occasionDate ?? right.recordedAt ?? DateTime(1)).compareTo(
+                left.occasionDate ?? left.recordedAt ?? DateTime(1),
               ),
         );
       scored.addAll(recent.map((record) => (record: record, score: 0)));
@@ -138,15 +202,25 @@ class MemoryRetriever {
       final rightDate = dateBasis == DiaryDateBasis.recorded
           ? right.record.recordedAt
           : right.record.occasionDate;
+      if (isSummaryQuery && dateRanges.isNotEmpty) {
+        return (leftDate ?? DateTime(1)).compareTo(rightDate ?? DateTime(1));
+      }
       return (rightDate ?? DateTime(1)).compareTo(leftDate ?? DateTime(1));
     });
 
-    final matches = scored.take(AiConfig.maxRetrievedRecords).toList();
+    final maxResults = (dateRanges.isNotEmpty && (terms.isEmpty || isSummaryQuery))
+        ? AiConfig.maxSummaryRetrievedRecords
+        : AiConfig.maxRetrievedRecords;
+    final matches = scored.take(maxResults).toList();
+
     return RetrievalResult(
       question: question,
       dateRange: dateRange,
+      dateRanges: dateRanges,
       dateBasis: dateBasis,
+      mismatchedOccasionDates: mismatchedOccasionDates,
       usedFallback: usedFallback,
+      isSummaryQuery: isSummaryQuery,
       memories: [
         for (var index = 0; index < matches.length; index++)
           RetrievedMemory(
@@ -161,6 +235,24 @@ class MemoryRetriever {
     r'\b(record|recorded|recording|wrote|write|written|logged|journaled|entered|created|added|saved)\b',
   ).hasMatch(question.toLowerCase());
 
+  bool _isSummaryQuestion(String question) => RegExp(
+    r'\b(summari[sz]e|summary|recap|overview|review|how was|what happened|what did i do|what have i done|catch me up|brief me|compare)\b',
+  ).hasMatch(question.toLowerCase());
+
+  bool _looksLikeFollowUp(String question) => RegExp(
+    r'\b(more|detail|details|elaborate|explain that|who else|what else|why|that|those|them|it|there|tell me more)\b',
+  ).hasMatch(question.toLowerCase());
+
+  bool _mentionsAnyPerson(String question, List<DiaryRecord> records) {
+    for (final record in records) {
+      if (record.type == DiaryRecordType.person &&
+          ([record.title, ...record.aliases].any((a) => _mentions(question, a)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool _asksLatestRecordedDate(String question) {
     final normalized = question.toLowerCase();
     final asksForLatest = RegExp(r'\b(last|latest|most recent)\b')
@@ -173,11 +265,14 @@ class MemoryRetriever {
     return asksForLatest && asksForDate && mentionsEntry;
   }
 
-  Set<String> _searchTerms(String question) {
+  Set<String> _searchTerms(String question, {bool stripDateWords = false}) {
     final tokens = question.toLowerCase().split(RegExp(r'[^a-z0-9]+'));
     return {
       for (final token in tokens)
-        if (token.length > 2 && !_stopWords.contains(token)) _normalize(token),
+        if (token.length > 2 &&
+            !_stopWords.contains(token) &&
+            (!stripDateWords || !_dateWords.contains(token)))
+          _normalize(token),
     };
   }
 
@@ -190,14 +285,14 @@ class MemoryRetriever {
       if (bodyTerms.contains(term)) score += 2;
     }
     if (RegExp(
-      r'\b(about me|myself|my profile|who am i)\b',
+      r'\b(about me|myself|my profile|who am i|my preferences|my routine)\b',
       caseSensitive: false,
     ).hasMatch(question)) {
       if (record.type == DiaryRecordType.profile) score += 12;
       if (record.type == DiaryRecordType.memory) score += 4;
     }
     if (record.type == DiaryRecordType.person &&
-        record.aliases.any((alias) => _mentions(question, alias))) {
+        ([record.title, ...record.aliases].any((alias) => _mentions(question, alias)))) {
       score += 12;
     }
     for (final person in record.linkedPeople) {
@@ -241,10 +336,8 @@ class MemoryRetriever {
   };
 
   String _normalize(String token) {
-    if (token == 'met' || token == 'meeting' || token == 'meetings') {
-      return 'meet';
-    }
-    if (token == 'appointments') return 'appointment';
+    final irregular = _irregularVerbs[token];
+    if (irregular != null) return irregular;
     if (token.endsWith('ing') && token.length > 5) {
       return token.substring(0, token.length - 3);
     }
@@ -257,40 +350,175 @@ class MemoryRetriever {
     if (token.endsWith('ed') && token.length > 4) {
       return token.substring(0, token.length - 2);
     }
+    if (token.endsWith('es') && token.length > 4) {
+      return token.substring(0, token.length - 2);
+    }
     if (token.endsWith('s') && token.length > 4) {
       return token.substring(0, token.length - 1);
     }
     return token;
   }
 
+  static const _irregularVerbs = {
+    'met': 'meet',
+    'meeting': 'meet',
+    'meetings': 'meet',
+    'appointments': 'appointment',
+    'went': 'go',
+    'going': 'go',
+    'saw': 'see',
+    'seen': 'see',
+    'spoke': 'speak',
+    'spoken': 'speak',
+    'wrote': 'write',
+    'written': 'write',
+    'ate': 'eat',
+    'eaten': 'eat',
+    'bought': 'buy',
+    'ran': 'run',
+    'made': 'make',
+    'took': 'take',
+    'taken': 'take',
+    'came': 'come',
+    'got': 'get',
+    'gotten': 'get',
+    'spent': 'spend',
+    'felt': 'feel',
+    'thought': 'think',
+    'left': 'leave',
+    'found': 'find',
+    'told': 'tell',
+    'sent': 'send',
+    'paid': 'pay',
+    'drove': 'drive',
+    'driven': 'drive',
+  };
+
   static const _stopWords = {
     'about',
+    'activities',
+    'activity',
     'after',
     'ago',
+    'all',
+    'also',
     'and',
+    'any',
+    'anything',
     'are',
+    'been',
+    'being',
+    'between',
+    'brief',
+    'can',
+    'compare',
+    'comparing',
+    'comparison',
+    'could',
+    'day',
+    'days',
+    'diary',
     'did',
+    'difference',
+    'does',
+    'doing',
+    'done',
+    'entries',
+    'entry',
+    'even',
+    'event',
+    'events',
+    'everything',
     'for',
     'from',
+    'give',
+    'had',
+    'happen',
+    'happened',
+    'happening',
+    'has',
     'have',
+    'having',
+    'here',
     'how',
     'into',
+    'journal',
+    'just',
     'last',
+    'list',
+    'many',
+    'memo',
+    'memos',
+    'mine',
+    'month',
+    'months',
+    'more',
+    'most',
+    'much',
+    'myself',
     'next',
+    'note',
+    'notes',
+    'nothing',
+    'only',
+    'our',
+    'ours',
+    'over',
+    'overview',
+    'please',
+    'really',
+    'recap',
+    'review',
+    'should',
+    'show',
+    'some',
+    'something',
+    'still',
+    'summarize',
+    'summarizing',
+    'summarise',
+    'summarising',
+    'summary',
+    'tell',
+    'than',
     'that',
     'the',
+    'their',
+    'them',
+    'then',
+    'there',
+    'these',
+    'they',
+    'thing',
+    'things',
     'this',
+    'those',
+    'through',
+    'todays',
+    'today',
+    'tomorrow',
+    'tonight',
+    'until',
+    'very',
     'was',
+    'week',
+    'weekend',
+    'weeks',
+    'were',
     'what',
     'when',
     'where',
+    'which',
     'who',
+    'will',
     'with',
+    'would',
+    'year',
+    'years',
+    'yesterday',
     'you',
     'your',
-    'today',
-    'yesterday',
-    'tomorrow',
+    'yours',
     'monday',
     'tuesday',
     'wednesday',
@@ -298,6 +526,50 @@ class MemoryRetriever {
     'friday',
     'saturday',
     'sunday',
+  };
+
+  static const _dateWords = {
+    'january',
+    'jan',
+    'february',
+    'feb',
+    'march',
+    'mar',
+    'april',
+    'apr',
+    'may',
+    'june',
+    'jun',
+    'july',
+    'jul',
+    'august',
+    'aug',
+    'september',
+    'sept',
+    'sep',
+    'october',
+    'oct',
+    'november',
+    'nov',
+    'december',
+    'dec',
+    'morning',
+    'afternoon',
+    'evening',
+    'before',
+    'after',
+    'past',
+    'previous',
+    'one',
+    'two',
+    'three',
+    'four',
+    'five',
+    'six',
+    'seven',
+    'eight',
+    'nine',
+    'ten',
   };
 
   static const _recordedDateTerms = {

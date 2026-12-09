@@ -116,6 +116,102 @@ void main() {
       expect(reply.sources, isEmpty);
     },
   );
+
+  test(
+    'summarises my day using system date comparison and backdated occasion dates',
+    () async {
+      final capturingEngine = _CapturingAiEngine(
+        'You had a productive day with a sprint update and a run.',
+      );
+      final repository = _InMemoryRepository([
+        DiaryRecord(
+          id: 'today-note',
+          type: DiaryRecordType.entry,
+          title: 'Daily work',
+          text: 'Finished the Windows build fix.',
+          occasionDate: DateTime(2026, 12, 8),
+          recordedAt: DateTime(2026, 12, 8, 21, 30),
+        ),
+        DiaryRecord(
+          id: 'earlier-note',
+          type: DiaryRecordType.entry,
+          title: 'Weekend trip',
+          text: 'Visited the coast.',
+          occasionDate: DateTime(2026, 12, 5),
+          recordedAt: DateTime(2026, 12, 8, 20, 0),
+        ),
+      ]);
+      final service = AiAssistantService(
+        repository: repository,
+        engine: capturingEngine,
+        retriever: MemoryRetriever(repository: repository),
+      );
+
+      final reply = await service.ask(
+        question: 'Summarise my day',
+        conversation: const [],
+        now: DateTime(2026, 12, 8, 22, 42),
+      );
+
+      expect(reply.text, contains('productive day'));
+      expect(reply.sources.single.id, 'today-note');
+      expect(
+        capturingEngine.lastPrompt,
+        contains('System local date and time: Tuesday, 2026-12-08 22:42'),
+      );
+      expect(
+        capturingEngine.lastPrompt,
+        contains('Occasion: Tue 2026-12-08 (today)'),
+      );
+      expect(capturingEngine.lastPrompt, isNot(contains('Weekend trip')));
+    },
+  );
+
+  test(
+    'explains when today only has entries backdated to a different occasion date',
+    () async {
+      final repository = _InMemoryRepository([
+        DiaryRecord(
+          id: 'backdated',
+          type: DiaryRecordType.entry,
+          title: 'Saturday outing',
+          text: 'Went hiking.',
+          occasionDate: DateTime(2026, 12, 5),
+          recordedAt: DateTime(2026, 12, 8, 11, 0),
+        ),
+      ]);
+      final service = AiAssistantService(
+        repository: repository,
+        engine: _UnusedAiEngine(),
+        retriever: MemoryRetriever(repository: repository),
+      );
+
+      final reply = await service.ask(
+        question: 'Summarise my day',
+        conversation: const [],
+        now: DateTime(2026, 12, 8, 22, 42),
+      );
+
+      expect(reply.text, contains('2026-12-05'));
+      expect(reply.sources, isEmpty);
+    },
+  );
+
+  test('answers system date and time questions directly', () async {
+    final service = AiAssistantService(
+      repository: _InMemoryRepository(const []),
+      engine: _UnusedAiEngine(),
+      retriever: MemoryRetriever(repository: _InMemoryRepository(const [])),
+    );
+
+    final reply = await service.ask(
+      question: "What is today's date?",
+      conversation: const [],
+      now: DateTime(2026, 12, 8, 22, 42),
+    );
+
+    expect(reply.text, contains('Tuesday, 2026-12-08 at 22:42'));
+  });
 }
 
 class _InMemoryRepository extends DiaryRepository {
@@ -141,4 +237,17 @@ class _FixedAnswerAiEngine extends LocalAiEngine {
 
   @override
   Future<String> generate(String prompt) async => answer;
+}
+
+class _CapturingAiEngine extends LocalAiEngine {
+  _CapturingAiEngine(this.answer);
+
+  final String answer;
+  String? lastPrompt;
+
+  @override
+  Future<String> generate(String prompt) async {
+    lastPrompt = prompt;
+    return answer;
+  }
 }

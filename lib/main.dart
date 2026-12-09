@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -110,22 +111,36 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   bool _isLoadingDevices = false;
   String? _deviceLoadError;
   bool _isApplyingAiSettings = false;
+  Future<void>? _aiSettingsLoad;
+  late final AppLifecycleListener _lifecycleListener;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        if (_repository.isUnlocked) {
+          try {
+            await _flushData();
+          } catch (_) {}
+          _repository.lock();
+        }
+        return AppExitResponse.exit;
+      },
+    );
     _aiEngine = LocalAiEngine();
     _assistantService = AiAssistantService(
       repository: _repository,
       engine: _aiEngine,
     );
-    unawaited(_loadAiSettings());
+    _aiSettingsLoad = _loadAiSettings();
     _prepareVault();
   }
 
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _idleLockTimer?.cancel();
     _saveTimer?.cancel();
@@ -144,10 +159,17 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed ||
-        _vaultPhase != _VaultPhase.unlocked) {
+    if (_vaultPhase != _VaultPhase.unlocked) return;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_saveTimer != null) {
+        unawaited(_flushData());
+      }
       return;
     }
+    if (state != AppLifecycleState.resumed) return;
     final lastActivity = _lastActivity;
     if (lastActivity != null &&
         DateTime.now().difference(lastActivity) >= _idleLockDuration) {
@@ -218,6 +240,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
         _vaultPhase = _VaultPhase.unlocked;
       });
       _recordActivity();
+      unawaited(_preloadAiEngine());
     } catch (_) {
       _repository.lock();
       rethrow;
@@ -423,11 +446,23 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
           : 'When did you record this entry?',
     );
     if (date == null || !mounted) return;
-    final selectedDate = DateTime(date.year, date.month, date.day);
     if (dateBasis == DiaryDateBasis.occasion) {
-      _updateNote(note, occasionDate: selectedDate);
+      _updateNote(
+        note,
+        occasionDate: DateTime(date.year, date.month, date.day),
+      );
     } else {
-      _updateNote(note, recordedAt: selectedDate);
+      _updateNote(
+        note,
+        recordedAt: DateTime(
+          date.year,
+          date.month,
+          date.day,
+          currentDate.hour,
+          currentDate.minute,
+          currentDate.second,
+        ),
+      );
     }
   }
 
@@ -575,6 +610,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
       _isAnswering = true;
     });
     try {
+      await _aiSettingsLoad;
       _syncActiveThread();
       await _flushData();
       final reply = await _assistantService.ask(
@@ -729,6 +765,16 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
     setState(() => _aiSettings = loaded);
   }
 
+  Future<void> _preloadAiEngine() async {
+    try {
+      await _aiSettingsLoad;
+      await _assistantService.initialize();
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Surface missing model or device errors only when the user invokes AI or opens Settings.
+    }
+  }
+
   Future<void> _refreshComputeDevices() async {
     if (_isLoadingDevices) return;
     setState(() {
@@ -752,6 +798,7 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
   Future<void> _applyAiSettings(AiComputeSettings next) async {
     setState(() => _isApplyingAiSettings = true);
     try {
+      await _aiSettingsLoad;
       await _settingsStore.save(next);
       await _aiEngine.applyComputeSettings(next, loadIfIdle: true);
       if (!mounted) return;
@@ -1783,7 +1830,9 @@ class _MemoHomeState extends State<MemoHome> with WidgetsBindingObserver {
                                       ),
                                       const SizedBox(height: 6),
                                       Text(
-                                        _formatDate(note.updatedAt),
+                                        _formatDate(
+                                          note.occasionDate ?? note.recordedAt,
+                                        ),
                                         style: const TextStyle(
                                           color: _muted,
                                           fontSize: 9,

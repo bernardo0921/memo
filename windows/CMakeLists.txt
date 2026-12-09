@@ -98,6 +98,12 @@ else()
   set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 
+# Keep ExternalProject sub-builds (such as ggml-vulkan's vulkan-shaders-gen)
+# in a short path under the build root so MSBuild FileTracker (.tlog) stays
+# below Windows MAX_PATH during CMake TryCompile.
+include(ExternalProject)
+set_property(DIRECTORY PROPERTY EP_BASE "${CMAKE_BINARY_DIR}/ep")
+
 FetchContent_Declare(
   llama_cpp
   GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
@@ -105,6 +111,8 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(llama_cpp)
+
+set_property(DIRECTORY PROPERTY EP_BASE "")
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")

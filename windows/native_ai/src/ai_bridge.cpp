@@ -23,15 +23,16 @@
 namespace {
 
 constexpr uint32_t kContextSize = 4096;
-constexpr int32_t kBatchSize = 4096;
+constexpr int32_t kBatchSize = 512;
 constexpr int32_t kGpuLayersAuto = -1;
 constexpr int32_t kGpuLayersAll = -2;
-constexpr size_t kVramHeadroomBytes = 512ull * 1024ull * 1024ull;
+constexpr size_t kVramHeadroomBytes = 256ull * 1024ull * 1024ull;
 std::atomic_bool g_cancel_requested{false};
 
 struct AiEngine {
   llama_model* model = nullptr;
   llama_context* context = nullptr;
+  std::vector<llama_token> cached_tokens;
 
   ~AiEngine() {
     if (context != nullptr) llama_free(context);
@@ -171,16 +172,21 @@ ggml_backend_dev_t resolve_device(const char* device_name_utf8, bool& force_cpu)
   return find_best_gpu_device();
 }
 
-llama_context_params build_context_params() {
+llama_context_params build_context_params(bool quantized_kv) {
   auto context_params = llama_context_default_params();
   context_params.n_ctx = kContextSize;
   context_params.n_batch = kBatchSize;
-  context_params.n_ubatch = 512;
+  context_params.n_ubatch = kBatchSize;
+  context_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+  if (quantized_kv) {
+    context_params.type_k = GGML_TYPE_Q8_0;
+    context_params.type_v = GGML_TYPE_Q8_0;
+  }
   const auto hardware_threads = std::max(1u, std::thread::hardware_concurrency());
-  const auto inference_threads = static_cast<int32_t>(
+  context_params.n_threads = static_cast<int32_t>(
       std::min(hardware_threads, 6u));
-  context_params.n_threads = inference_threads;
-  context_params.n_threads_batch = inference_threads;
+  context_params.n_threads_batch = static_cast<int32_t>(
+      std::min(hardware_threads, 12u));
   return context_params;
 }
 
@@ -394,9 +400,14 @@ void* memo_ai_create_with_config(
 
       engine->model = llama_model_load_from_file(model_path_utf8, model_params);
       if (engine->model != nullptr) {
-        auto context_params = build_context_params();
+        auto context_params = build_context_params(true);
         context_params.abort_callback = should_abort;
         engine->context = llama_init_from_model(engine->model, context_params);
+        if (engine->context == nullptr) {
+          auto fallback_params = build_context_params(false);
+          fallback_params.abort_callback = should_abort;
+          engine->context = llama_init_from_model(engine->model, fallback_params);
+        }
       }
 
       if (engine->model != nullptr && engine->context != nullptr) {
@@ -479,10 +490,13 @@ int32_t memo_ai_generate(
     const std::string user_prompt(prompt_utf8);
     const std::string formatted = format_prompt(
         engine->model,
-        "You are a private diary assistant. Answer from the supplied local "
-        "records only. Never invent facts or dates. Clearly say when records "
-        "do not contain enough information. Cite factual claims with the "
-        "provided source IDs.",
+        "You are Memo, a private second-brain diary assistant. "
+        "Answer personal questions strictly from the provided local records, "
+        "never inventing facts, activities, people, or dates. "
+        "Use the provided system date/time and distinguish occasion dates "
+        "(when events happened) from recorded dates (when notes were written). "
+        "Cite supporting records inline like [S1], [S2]. "
+        "Say clearly when records lack enough detail.",
         user_prompt);
 
     std::vector<llama_token> tokens(kContextSize);
@@ -511,28 +525,52 @@ int32_t memo_ai_generate(
           "The retrieved diary context is too long. Try a more specific question.");
     }
     tokens.resize(static_cast<size_t>(token_count));
-    llama_memory_clear(llama_get_memory(context), true);
 
-    BatchScope batch_scope(llama_batch_init(token_count, 0, 1));
+    // Reuse KV cache entries for the matching prompt prefix (such as the static system prompt).
+    auto* memory = llama_get_memory(context);
+    size_t prefix_len = 0;
+    const size_t max_prefix = std::min(engine->cached_tokens.size(), tokens.size() - 1);
+    while (prefix_len < max_prefix &&
+           engine->cached_tokens[prefix_len] == tokens[prefix_len]) {
+      ++prefix_len;
+    }
+    if (prefix_len > 0) {
+      if (!llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(prefix_len), -1)) {
+        llama_memory_clear(memory, true);
+        prefix_len = 0;
+      }
+    } else {
+      llama_memory_clear(memory, true);
+    }
+    engine->cached_tokens.clear();
+
+    BatchScope batch_scope(llama_batch_init(kBatchSize, 0, 1));
     auto& batch = batch_scope.batch;
     if (batch.token == nullptr || batch.pos == nullptr ||
         batch.n_seq_id == nullptr || batch.seq_id == nullptr ||
         batch.logits == nullptr) {
       throw std::runtime_error("Could not allocate an inference batch.");
     }
-    for (int32_t index = 0; index < token_count; ++index) {
-      batch.token[index] = tokens[static_cast<size_t>(index)];
-      batch.pos[index] = index;
-      batch.n_seq_id[index] = 1;
-      batch.seq_id[index][0] = 0;
-      batch.logits[index] = index == token_count - 1;
-    }
-    batch.n_tokens = token_count;
+
     g_cancel_requested.store(false, std::memory_order_relaxed);
-    const int32_t prompt_result = llama_decode(context, batch);
-    if (prompt_result != 0) {
-      if (g_cancel_requested.load(std::memory_order_relaxed)) return 2;
-      throw std::runtime_error("llama.cpp could not evaluate the diary prompt.");
+    for (size_t offset = prefix_len; offset < tokens.size();
+         offset += static_cast<size_t>(kBatchSize)) {
+      const int32_t chunk = static_cast<int32_t>(std::min(
+          static_cast<size_t>(kBatchSize), tokens.size() - offset));
+      for (int32_t i = 0; i < chunk; ++i) {
+        const size_t token_index = offset + static_cast<size_t>(i);
+        batch.token[i] = tokens[token_index];
+        batch.pos[i] = static_cast<llama_pos>(token_index);
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = (token_index + 1 == tokens.size());
+      }
+      batch.n_tokens = chunk;
+      const int32_t prompt_result = llama_decode(context, batch);
+      if (prompt_result != 0) {
+        if (g_cancel_requested.load(std::memory_order_relaxed)) return 2;
+        throw std::runtime_error("llama.cpp could not evaluate the diary prompt.");
+      }
     }
 
     SamplerScope sampler_scope(
@@ -543,6 +581,7 @@ int32_t memo_ai_generate(
     }
     llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
 
+    std::vector<llama_token> session_tokens = tokens;
     std::string generated;
     int32_t position = token_count;
     const auto max_output = static_cast<size_t>(output_capacity - 1);
@@ -569,9 +608,11 @@ int32_t memo_ai_generate(
         if (g_cancel_requested.load(std::memory_order_relaxed)) return 2;
         throw std::runtime_error("llama.cpp stopped while generating a response.");
       }
+      session_tokens.push_back(token);
     }
 
     if (g_cancel_requested.load(std::memory_order_relaxed)) return 2;
+    engine->cached_tokens = std::move(session_tokens);
     const auto copied = std::min(generated.size(), max_output);
     std::memcpy(output, generated.data(), copied);
     output[copied] = '\0';

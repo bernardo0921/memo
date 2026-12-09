@@ -143,11 +143,50 @@ class DiaryRecord {
   String get displayDate =>
       'Occasion: ${_formatDate(occasionDate)}; recorded: ${_formatDate(recordedAt)}';
 
+  /// Formats the record's occasion and recorded timestamps alongside their
+  /// weekday and day difference relative to [localNow].
+  String describeDatesRelativeTo(DateTime localNow) {
+    final occasionLabel = occasionDate == null
+        ? 'unknown'
+        : _formatWithRelative(occasionDate!, localNow, includeMidnightTime: false);
+    final recordedLabel = recordedAt == null
+        ? 'unknown'
+        : _formatWithRelative(recordedAt!, localNow, includeMidnightTime: true);
+    return 'Occasion: $occasionLabel; Recorded: $recordedLabel';
+  }
+
   String _formatDate(DateTime? date) {
     if (date == null) return 'unknown';
     return '${date.year.toString().padLeft(4, '0')}-'
         '${date.month.toString().padLeft(2, '0')}-'
         '${date.day.toString().padLeft(2, '0')}';
+  }
+
+  String _formatWithRelative(
+    DateTime date,
+    DateTime localNow, {
+    required bool includeMidnightTime,
+  }) {
+    const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    final weekday = weekdays[date.weekday - 1];
+    final isoDate = _formatDate(date);
+    final hasTime =
+        date.hour != 0 || date.minute != 0 || (includeMidnightTime && date.second != 0);
+    final timePart = hasTime
+        ? ' ${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}'
+        : '';
+
+    final today = DateTime(localNow.year, localNow.month, localNow.day);
+    final targetDay = DateTime(date.year, date.month, date.day);
+    final dayDiff = today.difference(targetDay).inDays;
+    final relative = switch (dayDiff) {
+      0 => 'today',
+      1 => 'yesterday',
+      -1 => 'tomorrow',
+      > 1 => '$dayDiff days ago',
+      _ => 'in ${-dayDiff} days',
+    };
+    return '$weekday $isoDate$timePart ($relative)';
   }
 }
 

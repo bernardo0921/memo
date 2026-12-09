@@ -32,7 +32,12 @@ class AiAssistantService {
     DateTime? now,
   }) async {
     final localNow = now ?? DateTime.now();
-    final retrieval = await _retriever.retrieve(question, localNow);
+    final retrieval = await _retriever.retrieve(
+      question,
+      localNow,
+      conversation: conversation,
+    );
+
     if (retrieval.requestsLatestRecordedDate) {
       if (retrieval.memories.isEmpty) {
         return const AssistantReply(
@@ -49,6 +54,13 @@ class AiAssistantService {
       );
     }
 
+    if (_asksForSystemDateTime(question) && retrieval.memories.isEmpty) {
+      return AssistantReply(
+        text: 'It is currently ${_formatDateTime(localNow)} (local system time).',
+        sources: const [],
+      );
+    }
+
     final referencesCurrentConversation = _asksAboutCurrentConversation(
       question,
     );
@@ -57,13 +69,36 @@ class AiAssistantService {
       retrieval,
       referencesCurrentConversation,
     );
+
     if (retrieval.memories.isEmpty && requiresPersonalEvidence) {
       final range = retrieval.dateRange;
-      final missing = range == null
-          ? 'I couldn’t find saved information that is enough to answer that personal question.'
-          : 'I couldn’t find any diary entries dated ${range.description}. '
-                'Your journal may not contain enough information to answer that.';
-      return AssistantReply(text: missing, sources: const []);
+      if (range == null) {
+        return const AssistantReply(
+          text:
+              'I couldn’t find saved information that is enough to answer that personal question.',
+          sources: [],
+        );
+      }
+      if (retrieval.mismatchedOccasionDates.isNotEmpty) {
+        final uniqueDates = retrieval.mismatchedOccasionDates
+            .map(_formatDate)
+            .toSet()
+            .toList()
+          ..sort();
+        final count = retrieval.mismatchedOccasionDates.length;
+        return AssistantReply(
+          text:
+              'I couldn’t find enough information dated ${range.description} (${_formatDate(range.startInclusive)}) by occasion date. '
+              'You did record $count ${count == 1 ? 'entry' : 'entries'} on that day for a different occasion date (${uniqueDates.join(', ')}).',
+          sources: const [],
+        );
+      }
+      return AssistantReply(
+        text:
+            'I couldn’t find any diary entries dated ${range.description}. '
+            'Your journal may not contain enough information to answer that.',
+        sources: const [],
+      );
     }
 
     final answer = await _engine.generate(
@@ -80,6 +115,7 @@ class AiAssistantService {
         .allMatches(answer)
         .map((match) => match.group(1)!)
         .toSet();
+
     if (citedReferences.isNotEmpty &&
         !allowedReferences.containsAll(citedReferences)) {
       return AssistantReply(
@@ -92,6 +128,17 @@ class AiAssistantService {
 
     if (citedReferences.isEmpty) {
       if (requiresPersonalEvidence) {
+        final isGroundedDateSummary =
+            !retrieval.usedFallback &&
+            retrieval.dateRanges.isNotEmpty &&
+            retrieval.isSummaryQuery &&
+            retrieval.memories.isNotEmpty;
+        if (isGroundedDateSummary) {
+          return AssistantReply(
+            text: answer.trim(),
+            sources: retrieval.sources,
+          );
+        }
         return AssistantReply(
           text: retrieval.usedFallback
               ? 'I couldn’t find enough supporting detail in the recent entries I checked. Try mentioning a person, place, or activity, or review the entries below.'
@@ -131,9 +178,9 @@ class AiAssistantService {
   ) {
     if (referencesCurrentConversation) return false;
     final normalized = question.toLowerCase();
-    if (retrieval.dateRange != null &&
+    if ((retrieval.dateRange != null || retrieval.dateRanges.isNotEmpty) &&
         RegExp(
-          r'\b(meet|meeting|discuss|visit|work|attend|activity|appointment|happen|do)\b',
+          r'\b(meet|met|meeting|discuss|discussed|visit|visited|work|worked|attend|attended|activity|activities|appointment|happen|happened|do|did|done|summari[sz]e|summary|recap|overview|review|compare|was|were)\b',
         ).hasMatch(normalized)) {
       return true;
     }
@@ -150,13 +197,17 @@ class AiAssistantService {
     final hasFirstPerson = RegExp(r'\b(i|me|my|mine|we|us|our|ours)\b')
         .hasMatch(normalized);
     final asksForFact = RegExp(
-      r'\b(what|who|where|when|which|how many|how often|did|have|am|was|were|tell me|describe|summari[sz]e)\b',
+      r'\b(what|who|where|when|which|how|did|have|am|was|were|tell me|describe|summari[sz]e|recap)\b',
     ).hasMatch(normalized);
     final requestsAdviceOrGeneralHelp = RegExp(
       r'\b(should|could|recommend|advice|suggest|how to|explain|help me)\b',
     ).hasMatch(normalized);
     return hasFirstPerson && asksForFact && !requestsAdviceOrGeneralHelp;
   }
+
+  bool _asksForSystemDateTime(String question) => RegExp(
+    r"\b(?:what(?:'?s| is)\s+(?:today'?s\s+date|the\s+date|the\s+time|today)|what\s+day\s+is\s+(?:it|today)|current\s+(?:date|time))\b",
+  ).hasMatch(question.toLowerCase());
 
   bool _asksAboutCurrentConversation(String question) => RegExp(
     r'\b(this chat|this conversation|our chat|our conversation|just said|just discussed|what did we talk about)\b',
@@ -166,6 +217,22 @@ class AiAssistantService {
       '${date.year.toString().padLeft(4, '0')}-'
       '${date.month.toString().padLeft(2, '0')}-'
       '${date.day.toString().padLeft(2, '0')}';
+
+  String _formatDateTime(DateTime value) {
+    const weekdays = [
+      'Monday',
+      'Tuesday',
+      'Wednesday',
+      'Thursday',
+      'Friday',
+      'Saturday',
+      'Sunday',
+    ];
+    final time =
+        '${value.hour.toString().padLeft(2, '0')}:'
+        '${value.minute.toString().padLeft(2, '0')}';
+    return '${weekdays[value.weekday - 1]}, ${_formatDate(value)} at $time';
+  }
 
   Future<void> dispose() => _engine.dispose();
 }

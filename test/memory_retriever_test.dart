@@ -217,4 +217,79 @@ void main() {
       expect(result.usedFallback, isFalse);
     },
   );
+
+  test(
+    'summarises today using occasionDate and excludes entries set to another day',
+    () async {
+      await repository.saveWorkspace(
+        notes: [
+          JournalNote(
+            id: 'today-morning',
+            title: 'Morning standup',
+            body: 'Shared the sprint update.',
+            occasionDate: DateTime(2026, 12, 8, 9, 30),
+            recordedAt: DateTime(2026, 12, 8, 9, 35),
+            updatedAt: DateTime(2026, 12, 8, 9, 35),
+          ),
+          JournalNote(
+            id: 'today-evening',
+            title: 'Gym',
+            body: 'Ran 5 km after work.',
+            occasionDate: DateTime(2026, 12, 8, 18, 0),
+            recordedAt: DateTime(2026, 12, 8, 19, 0),
+            updatedAt: DateTime(2026, 12, 8, 19, 0),
+          ),
+          JournalNote(
+            id: 'backdated-today',
+            title: 'Saturday hike',
+            body: 'Hiked up the hill.',
+            occasionDate: DateTime(2026, 12, 5),
+            recordedAt: DateTime(2026, 12, 8, 10, 0),
+            updatedAt: DateTime(2026, 12, 8, 10, 0),
+          ),
+        ],
+        memories: const [],
+      );
+
+      final result = await MemoryRetriever(
+        repository: repository,
+      ).retrieve('Summarise my day', DateTime(2026, 12, 8, 22, 0));
+
+      expect(result.usedFallback, isFalse);
+      expect(result.memories.map((m) => m.record.id), [
+        'today-morning',
+        'today-evening',
+      ]);
+      expect(result.mismatchedOccasionDates, [DateTime(2026, 12, 5)]);
+    },
+  );
+
+  test(
+    'carries forward date context for follow-up questions in conversation',
+    () async {
+      await repository.saveWorkspace(
+        notes: [
+          JournalNote(
+            id: 'dec-5',
+            title: 'Dinner with Sam',
+            body: 'Went to a ramen shop with Sam.',
+            occasionDate: DateTime(2026, 12, 5),
+            recordedAt: DateTime(2026, 12, 8),
+            updatedAt: DateTime(2026, 12, 8),
+          ),
+        ],
+        memories: const [],
+      );
+
+      final result = await MemoryRetriever(repository: repository).retrieve(
+        'Tell me more about it',
+        DateTime(2026, 12, 8, 22, 0),
+        conversation: const [
+          AssistantMessage(text: 'What happened on Dec 5?', fromUser: true),
+        ],
+      );
+
+      expect(result.memories.map((m) => m.record.id), ['dec-5']);
+    },
+  );
 }
